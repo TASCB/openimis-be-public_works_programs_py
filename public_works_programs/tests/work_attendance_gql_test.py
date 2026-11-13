@@ -3,6 +3,7 @@ import json
 
 from core.models.openimis_graphql_test_case import BaseTestContext
 from core.test_helpers import create_test_interactive_user
+from public_works_programs.dates import local_today
 from public_works_programs.models import WorkAttendance, WorkAttendanceStatus
 from public_works_programs.tests.test_helpers import (
     create_in_progress_project,
@@ -25,7 +26,7 @@ class WorkAttendanceGQLTest(PatchedOpenIMISGraphQLTestCase):
         username = cls.user.username
         cls.project = create_in_progress_project(username)
         cls.worker = enroll_worker(cls.project, username)
-        cls.yesterday = datetime.date.today() - datetime.timedelta(days=1)
+        cls.yesterday = local_today() - datetime.timedelta(days=1)
 
         cls.attendance = WorkAttendance(
             project=cls.project,

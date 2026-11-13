@@ -8,9 +8,10 @@ from core.gql.gql_mutations.base_mutation import BaseHistoryModelCreateMutationM
 from core.schema import OpenIMISMutation
 from public_works_programs.apps import MODULE_NAME, PublicWorksProgramsConfig
 from public_works_programs.models import (
-    ProjectActivity, ProjectActivityMutation, ProjectActivityStatus,
+    PaySheet, PaySheetMutation, ProjectActivity, ProjectActivityMutation, ProjectActivityStatus,
     WorkAttendance, WorkAttendanceMutation, WorkAttendanceStatus,
 )
+from public_works_programs.pay_sheets import PaySheetService
 from public_works_programs.services import ActivityTypeService, ProjectActivityService, WorkAttendanceService
 from location.models import Location
 from social_protection.models import Activity
@@ -331,3 +332,128 @@ class DeleteProjectActivityMutation(BaseHistoryModelDeleteMutationMixin, BaseMut
 
     class Input(OpenIMISMutation.Input):
         ids = graphene.List(graphene.UUID)
+
+
+class _PaySheetStep:
+    """
+    One step in the life of a pay sheet. Subclasses name the right needed and call the service.
+    A mixin, not a mutation: graphene cannot subclass a mutation that already has its Input.
+    """
+    _mutation_module = MODULE_NAME
+    _model = PaySheet
+    _perms = None
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        _check_perms(user, getattr(PublicWorksProgramsConfig, cls._perms))
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        client_mutation_id = _pop_client_mutation_fields(data)
+        res = cls._step(PaySheetService(user), data)
+        if client_mutation_id and res['success']:
+            sheet = PaySheet.objects.get(id=res['data']['id'])
+            PaySheetMutation.object_mutated(user, client_mutation_id=client_mutation_id, pay_sheet=sheet)
+        return res if not res['success'] else None
+
+    @classmethod
+    def _step(cls, service, data):
+        raise NotImplementedError()
+
+
+class PreparePaySheetMutation(_PaySheetStep, BaseMutation):
+    """Work out a project's pay for a period from its attendance, as a draft."""
+    _mutation_class = "PreparePaySheetMutation"
+    _perms = "gql_pay_sheet_prepare_perms"
+
+    @classmethod
+    def _step(cls, service, data):
+        return service.prepare(
+            data["project_id"], data["period_start"], data["period_end"], data["daily_rate"], data.get("hours_per_day"),
+        )
+
+    class Input(OpenIMISMutation.Input):
+        project_id = graphene.UUID(required=True)
+        period_start = graphene.Date(required=True)
+        period_end = graphene.Date(required=True)
+        daily_rate = graphene.Decimal(required=True)
+        hours_per_day = graphene.Decimal(required=False)
+
+
+class RecalculatePaySheetMutation(_PaySheetStep, BaseMutation):
+    """Work a draft out again, after attendance was corrected."""
+    _mutation_class = "RecalculatePaySheetMutation"
+    _perms = "gql_pay_sheet_prepare_perms"
+
+    @classmethod
+    def _step(cls, service, data):
+        return service.recalculate(data["id"])
+
+    class Input(OpenIMISMutation.Input):
+        id = graphene.UUID(required=True)
+
+
+class SubmitPaySheetMutation(_PaySheetStep, BaseMutation):
+    """Send a draft for approval. From here its attendance is locked."""
+    _mutation_class = "SubmitPaySheetMutation"
+    _perms = "gql_pay_sheet_prepare_perms"
+
+    @classmethod
+    def _step(cls, service, data):
+        return service.submit(data["id"])
+
+    class Input(OpenIMISMutation.Input):
+        id = graphene.UUID(required=True)
+
+
+class ApprovePaySheetMutation(_PaySheetStep, BaseMutation):
+    _mutation_class = "ApprovePaySheetMutation"
+    _perms = "gql_pay_sheet_approve_perms"
+
+    @classmethod
+    def _step(cls, service, data):
+        return service.approve(data["id"])
+
+    class Input(OpenIMISMutation.Input):
+        id = graphene.UUID(required=True)
+
+
+class RejectPaySheetMutation(_PaySheetStep, BaseMutation):
+    _mutation_class = "RejectPaySheetMutation"
+    _perms = "gql_pay_sheet_approve_perms"
+
+    @classmethod
+    def _step(cls, service, data):
+        return service.reject(data["id"], data.get("reason"))
+
+    class Input(OpenIMISMutation.Input):
+        id = graphene.UUID(required=True)
+        reason = graphene.String(required=True, max_length=1024)
+
+
+class MarkPaySheetPaidMutation(_PaySheetStep, BaseMutation):
+    """Record that an approved sheet was paid out, with the payment's reference and date."""
+    _mutation_class = "MarkPaySheetPaidMutation"
+    _perms = "gql_pay_sheet_pay_perms"
+
+    @classmethod
+    def _step(cls, service, data):
+        return service.mark_paid(data["id"], data.get("payment_reference"), data.get("paid_at"))
+
+    class Input(OpenIMISMutation.Input):
+        id = graphene.UUID(required=True)
+        payment_reference = graphene.String(required=True, max_length=255)
+        paid_at = graphene.Date(required=True)
+
+
+class DeletePaySheetMutation(_PaySheetStep, BaseMutation):
+    """Delete a draft or rejected sheet. Its period becomes free for a new sheet."""
+    _mutation_class = "DeletePaySheetMutation"
+    _perms = "gql_pay_sheet_prepare_perms"
+
+    @classmethod
+    def _step(cls, service, data):
+        return service.delete(data["id"])
+
+    class Input(OpenIMISMutation.Input):
+        id = graphene.UUID(required=True)

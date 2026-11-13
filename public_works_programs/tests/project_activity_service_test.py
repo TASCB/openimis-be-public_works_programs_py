@@ -2,6 +2,7 @@ import datetime
 
 from django.test import TestCase
 
+from public_works_programs.dates import local_today
 from public_works_programs.models import ProjectActivity, ProjectActivityStatus, WorkAttendanceStatus
 from public_works_programs.services import (
     ActivityTypeService,
@@ -24,7 +25,7 @@ class ProjectActivityServiceTest(TestCase):
         cls.service = ProjectActivityService(cls.user)
         cls.project = create_in_progress_project(cls.user.username)
         cls.worker = enroll_worker(cls.project, cls.user.username)
-        cls.yesterday = datetime.date.today() - datetime.timedelta(days=1)
+        cls.yesterday = local_today() - datetime.timedelta(days=1)
 
     def _payload(self, **override):
         return {

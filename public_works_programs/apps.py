@@ -23,6 +23,17 @@ DEFAULT_CONFIG = {
     "gql_project_activity_create_perms": ["215022"],
     "gql_project_activity_update_perms": ["215023"],
     "gql_project_activity_delete_perms": ["215024"],
+    # Where the work is done: "today" and "in the future" are judged in this time zone, not the server's
+    "time_zone": "Africa/Dar_es_Salaam",
+    # Cash-for-work pay sheets, worked out from attendance
+    "gql_pay_sheet_search_perms": ["215031"],
+    "gql_pay_sheet_prepare_perms": ["215032"],  # prepare, recalculate, submit, delete
+    "gql_pay_sheet_approve_perms": ["215033"],  # approve, reject
+    "gql_pay_sheet_pay_perms": ["215034"],  # mark as paid
+    # Maker-checker: whoever prepared a pay sheet may not approve it
+    "pay_sheet_approver_must_differ": True,
+    # A present day with hours recorded is paid as hours / this many hours
+    "pay_sheet_default_hours_per_day": 8,
     # Activities can only be added to / changed on projects in one of these statuses
     "project_activity_editable_project_statuses": ["PREPARATION", "IN_PROGRESS"],
     # Attendance can only be recorded against projects in one of these statuses
@@ -46,6 +57,13 @@ class PublicWorksProgramsConfig(AppConfig):
     gql_project_activity_create_perms = None
     gql_project_activity_update_perms = None
     gql_project_activity_delete_perms = None
+    time_zone = None
+    gql_pay_sheet_search_perms = None
+    gql_pay_sheet_prepare_perms = None
+    gql_pay_sheet_approve_perms = None
+    gql_pay_sheet_pay_perms = None
+    pay_sheet_approver_must_differ = None
+    pay_sheet_default_hours_per_day = None
     project_activity_editable_project_statuses = None
     work_attendance_allowed_project_statuses = None
 
@@ -53,7 +71,8 @@ class PublicWorksProgramsConfig(AppConfig):
         from core.models import ModuleConfiguration
 
         cfg = ModuleConfiguration.get_or_default(self.name, DEFAULT_CONFIG)
-        self.__load_config(cfg)
+        # A stored configuration written before a setting existed must not switch that setting off
+        self.__load_config({**DEFAULT_CONFIG, **cfg})
         post_save.connect(self._reload_module_config, sender=ModuleConfiguration, weak=False)
 
     def _reload_module_config(self, sender, instance, **kwargs):

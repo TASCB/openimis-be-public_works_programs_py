@@ -2,6 +2,7 @@ import datetime
 
 from django.test import TestCase
 
+from public_works_programs.dates import local_today
 from public_works_programs.models import WorkAttendance, WorkAttendanceStatus
 from public_works_programs.services import WorkAttendanceService
 from public_works_programs.tests.test_helpers import (
@@ -20,7 +21,7 @@ class WorkAttendanceServiceTest(TestCase):
         cls.service = WorkAttendanceService(cls.user)
         cls.project = create_in_progress_project(cls.user.username)
         cls.worker = enroll_worker(cls.project, cls.user.username)
-        cls.yesterday = datetime.date.today() - datetime.timedelta(days=1)
+        cls.yesterday = local_today() - datetime.timedelta(days=1)
 
     def _payload(self, **override):
         return {
@@ -51,7 +52,7 @@ class WorkAttendanceServiceTest(TestCase):
         self.assertTrue(self.service.create(self._payload())['success'])
 
     def test_create_future_date_rejected(self):
-        result = self.service.create(self._payload(work_date=datetime.date.today() + datetime.timedelta(days=1)))
+        result = self.service.create(self._payload(work_date=local_today() + datetime.timedelta(days=1)))
         self.assertFalse(result['success'])
         self.assertIn('cannot be in the future', result['detail'])
 

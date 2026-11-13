@@ -17,9 +17,18 @@ from public_works_programs.gql_mutations import (
     CreateWorkAttendanceMutation,
     UpdateWorkAttendanceMutation,
     DeleteWorkAttendanceMutation,
+    PreparePaySheetMutation,
+    RecalculatePaySheetMutation,
+    SubmitPaySheetMutation,
+    ApprovePaySheetMutation,
+    RejectPaySheetMutation,
+    MarkPaySheetPaidMutation,
+    DeletePaySheetMutation,
 )
-from public_works_programs.gql_queries import ProjectActivityGQLType, WorkAttendanceGQLType
-from public_works_programs.models import ProjectActivity, WorkAttendance
+from public_works_programs.gql_queries import (
+    PaySheetGQLType, PaySheetLineGQLType, ProjectActivityGQLType, WorkAttendanceGQLType,
+)
+from public_works_programs.models import PaySheet, PaySheetLine, ProjectActivity, WorkAttendance
 
 
 class Query(graphene.ObjectType):
@@ -34,6 +43,39 @@ class Query(graphene.ObjectType):
         orderBy=graphene.List(of_type=graphene.String),
         client_mutation_id=graphene.String(),
     )
+
+    pay_sheet = OrderedDjangoFilterConnectionField(
+        PaySheetGQLType,
+        orderBy=graphene.List(of_type=graphene.String),
+        client_mutation_id=graphene.String(),
+    )
+    pay_sheet_line = OrderedDjangoFilterConnectionField(
+        PaySheetLineGQLType,
+        orderBy=graphene.List(of_type=graphene.String),
+        search=graphene.String(description="Part of the worker's first or last name"),
+    )
+
+    def resolve_pay_sheet(self, info, **kwargs):
+        Query._check_permissions(info.context.user, PublicWorksProgramsConfig.gql_pay_sheet_search_perms)
+
+        filters = []
+        client_mutation_id = kwargs.get("client_mutation_id", None)
+        if client_mutation_id:
+            wait_for_mutation(client_mutation_id)
+            filters.append(Q(mutations__mutation__client_mutation_id=client_mutation_id))
+
+        return gql_optimizer.query(PaySheet.objects.filter(*filters), info)
+
+    def resolve_pay_sheet_line(self, info, **kwargs):
+        Query._check_permissions(info.context.user, PublicWorksProgramsConfig.gql_pay_sheet_search_perms)
+
+        query = PaySheetLine.objects.filter(pay_sheet__is_deleted=False)
+        for term in (kwargs.get("search") or "").split():
+            query = query.filter(
+                Q(beneficiary__individual__first_name__icontains=term)
+                | Q(beneficiary__individual__last_name__icontains=term)
+            )
+        return gql_optimizer.query(query, info)
 
     def resolve_project_activity(self, info, **kwargs):
         Query._check_permissions(info.context.user, PublicWorksProgramsConfig.gql_project_activity_search_perms)
@@ -77,3 +119,11 @@ class Mutation(graphene.ObjectType):
     create_work_attendance = CreateWorkAttendanceMutation.Field()
     update_work_attendance = UpdateWorkAttendanceMutation.Field()
     delete_work_attendance = DeleteWorkAttendanceMutation.Field()
+
+    prepare_pay_sheet = PreparePaySheetMutation.Field()
+    recalculate_pay_sheet = RecalculatePaySheetMutation.Field()
+    submit_pay_sheet = SubmitPaySheetMutation.Field()
+    approve_pay_sheet = ApprovePaySheetMutation.Field()
+    reject_pay_sheet = RejectPaySheetMutation.Field()
+    mark_pay_sheet_paid = MarkPaySheetPaidMutation.Field()
+    delete_pay_sheet = DeletePaySheetMutation.Field()

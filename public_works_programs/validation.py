@@ -5,6 +5,7 @@ from django.utils.translation import gettext as _
 
 from core.validation import BaseModelValidation, ObjectExistsValidationMixin
 from public_works_programs.apps import PublicWorksProgramsConfig
+from public_works_programs.dates import local_today
 from location.models import Location
 from public_works_programs.models import (
     ProjectActivity, ProjectActivityStatus, WorkAttendance,
@@ -34,13 +35,34 @@ class WorkAttendanceValidation(BaseModelValidation, ObjectExistsValidationMixin)
             'activity_id': existing.activity_id,
             **{k: v for k, v in data.items() if k not in ('project_id', 'beneficiary_id')},
         }
-        errors = validate_work_attendance(merged, exclude_id=existing.id)
+        errors = _pay_sheet_lock_errors(existing.project_id, existing.work_date) \
+            or validate_work_attendance(merged, exclude_id=existing.id)
         if errors:
             raise ValidationError(errors)
 
     @classmethod
     def validate_delete(cls, user, **data):
         cls.validate_object_exists(data.get('id'))
+        existing = WorkAttendance.objects.get(id=data['id'])
+        errors = _pay_sheet_lock_errors(existing.project_id, existing.work_date)
+        if errors:
+            raise ValidationError(errors)
+
+
+def _pay_sheet_lock_errors(project_id, *work_dates):
+    """Attendance inside a submitted, approved or paid pay period can no longer change."""
+    # imported here: pay_sheets imports this module's siblings and would otherwise import in a circle
+    from public_works_programs.pay_sheets import locked_pay_sheet
+    for work_date in work_dates:
+        sheet = locked_pay_sheet(project_id, _as_date(work_date))
+        if sheet:
+            return [{"message": _(
+                "Attendance for %(day)s is locked: the pay sheet for %(start)s to %(end)s is %(status)s."
+            ) % {
+                'day': _as_date(work_date).isoformat(), 'start': sheet.period_start.isoformat(),
+                'end': sheet.period_end.isoformat(), 'status': sheet.status.lower(),
+            }}]
+    return []
 
 
 def validate_work_attendance(data, exclude_id=None):
@@ -65,7 +87,7 @@ def validate_work_attendance(data, exclude_id=None):
     work_date = _as_date(data.get('work_date'))
     if work_date is None:
         errors.append({"message": _("Work date is required.")})
-    elif work_date > datetime.date.today():
+    elif work_date > local_today():
         errors.append({"message": _("Work date cannot be in the future.")})
     else:
         duplicates = WorkAttendance.objects.filter(
@@ -77,6 +99,9 @@ def validate_work_attendance(data, exclude_id=None):
             errors.append({"message": _("Attendance for %(work_date)s is already recorded for this worker on this project.") % {
                 'work_date': work_date.isoformat(),
             }})
+
+    if work_date is not None:
+        errors.extend(_pay_sheet_lock_errors(project.id, work_date))
 
     hours_worked = data.get('hours_worked')
     if hours_worked is not None and not (0 <= float(hours_worked) <= 24):

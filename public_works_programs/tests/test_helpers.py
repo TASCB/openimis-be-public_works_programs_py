@@ -1,12 +1,21 @@
+import uuid
+
 from core.models import User
 from core.test_helpers import create_test_interactive_user
 from social_protection.models import Beneficiary, BeneficiaryStatus, ProjectStatus
 from social_protection.tests.test_helpers import create_individual, create_project, find_or_create_benefit_plan
 
 
+def create_user(prefix="pwp"):
+    """
+    A fresh test user. The name is unique on purpose: core caches users by name outside the test
+    transaction, so a name reused by a later test class finds a cached user whose rows were rolled back.
+    """
+    return create_test_interactive_user(username=f"{prefix}{uuid.uuid4().hex[:10]}")
+
+
 def get_admin_user():
-    user = User.objects.filter(username='admin', i_user__isnull=False).first()
-    return user or create_test_interactive_user(username='admin')
+    return create_user("pwpadmin")
 
 
 def create_in_progress_project(username, name="PWP Road Rehabilitation"):
