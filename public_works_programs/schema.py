@@ -15,7 +15,10 @@ from public_works_programs.gql_queries import WorkAttendanceGQLType
 from public_works_programs.models import WorkAttendance
 
 
-class Query(graphene.ObjectType):
+from .workflow_schema import PwpWorkflowQuery, ExecutePwp
+
+
+class Query(PwpWorkflowQuery, graphene.ObjectType):
     work_attendance = OrderedDjangoFilterConnectionField(
         WorkAttendanceGQLType,
         orderBy=graphene.List(of_type=graphene.String),
@@ -41,6 +44,7 @@ class Query(graphene.ObjectType):
 
 
 class Mutation(graphene.ObjectType):
+    execute_pwp = ExecutePwp.Field()
     create_work_attendance = CreateWorkAttendanceMutation.Field()
     update_work_attendance = UpdateWorkAttendanceMutation.Field()
     delete_work_attendance = DeleteWorkAttendanceMutation.Field()

@@ -55,3 +55,6 @@ class WorkAttendance(core_models.HistoryModel):
 class WorkAttendanceMutation(UUIDModel, ObjectMutation):
     work_attendance = models.ForeignKey(WorkAttendance, models.DO_NOTHING, related_name='mutations')
     mutation = models.ForeignKey(MutationLog, models.DO_NOTHING, related_name='work_attendance')
+
+# Register the household-first workflow models with Django.
+from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster, PwpDailyAttendance, PwpWorkflowEvent)  # noqa: F401,E501

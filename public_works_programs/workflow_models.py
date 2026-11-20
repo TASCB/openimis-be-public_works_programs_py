@@ -1,0 +1,101 @@
+"""Household-first PWP workflow, separate from the legacy individual project API."""
+import uuid
+from django.conf import settings
+from django.db import models
+
+
+class PwpRecord(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+
+    class Meta:
+        abstract = True
+
+
+class PwpProgramme(PwpRecord):
+    benefit_plan = models.OneToOneField("social_protection.BenefitPlan", on_delete=models.PROTECT, related_name="pwp_programme")
+    code = models.CharField(max_length=32, unique=True)
+    name = models.CharField(max_length=255)
+    location = models.ForeignKey("location.Location", on_delete=models.PROTECT, null=True)
+    registration_districts = models.ManyToManyField("location.Location", blank=True, related_name="+")
+    pmt_cutoff = models.DecimalField(max_digits=8, decimal_places=4, null=True)
+    start_date = models.DateField()
+    end_date = models.DateField()
+    is_active = models.BooleanField(default=True)
+
+
+class PwpWageSettings(PwpRecord):
+    programme = models.OneToOneField(PwpProgramme, on_delete=models.PROTECT, related_name="wage_settings")
+    daily_wage = models.DecimalField(max_digits=18, decimal_places=2)
+
+
+class PwpWorkingDaySettings(PwpRecord):
+    programme = models.OneToOneField(PwpProgramme, on_delete=models.PROTECT, related_name="working_day_settings")
+    maximum_monthly_days = models.PositiveSmallIntegerField()
+    maximum_total_days = models.PositiveSmallIntegerField()
+
+
+class PwpHousehold(PwpRecord):
+    beneficiary = models.OneToOneField("social_protection.GroupBeneficiary", on_delete=models.PROTECT, related_name="pwp_enrollment")
+    programme = models.ForeignKey(PwpProgramme, on_delete=models.PROTECT, related_name="households")
+    household = models.ForeignKey("individual.Group", on_delete=models.PROTECT)
+    pmt_score = models.DecimalField(max_digits=12, decimal_places=6)
+    cutoff_used = models.DecimalField(max_digits=8, decimal_places=4)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["programme", "household"], name="pwp_unique_programme_household")]
+
+
+class PwpSpd(PwpRecord):
+    programme = models.ForeignKey(PwpProgramme, on_delete=models.PROTECT, related_name="spds")
+    name = models.CharField(max_length=255)
+    location = models.ForeignKey("location.Location", on_delete=models.PROTECT)
+    sector = models.CharField(max_length=100)
+    description = models.TextField(blank=True)
+    start_date = models.DateField()
+    end_date = models.DateField()
+    budget = models.DecimalField(max_digits=18, decimal_places=2)
+    capture_source = models.CharField(max_length=10, choices=[("WEB", "Web"), ("MOBILE", "Mobile")])
+    client_reference = models.UUIDField(unique=True, default=uuid.uuid4)
+    details = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=24, default="PAA_REVIEW")
+    paa_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    tmu_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+
+
+class PwpMuster(PwpRecord):
+    spd = models.ForeignKey(PwpSpd, on_delete=models.PROTECT, related_name="musters")
+    year = models.PositiveSmallIntegerField()
+    month = models.PositiveSmallIntegerField()
+    maximum_days = models.PositiveSmallIntegerField()
+    maximum_monthly_days = models.PositiveSmallIntegerField()
+    maximum_total_days = models.PositiveSmallIntegerField()
+    daily_wage = models.DecimalField(max_digits=18, decimal_places=2)
+    status = models.CharField(max_length=24, default="DRAFT")
+    paa_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    tmu_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    payroll = models.OneToOneField("payroll.Payroll", null=True, blank=True, on_delete=models.PROTECT, related_name="pwp_muster")
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["spd", "year", "month"], name="pwp_unique_spd_month")]
+
+
+class PwpDailyAttendance(PwpRecord):
+    muster = models.ForeignKey(PwpMuster, on_delete=models.PROTECT, related_name="attendance")
+    enrollment = models.ForeignKey(PwpHousehold, on_delete=models.PROTECT)
+    worker = models.ForeignKey("individual.Individual", null=True, blank=True, on_delete=models.PROTECT)
+    work_date = models.DateField()
+    present = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["muster", "enrollment", "work_date"], name="pwp_unique_household_work_day")]
+
+
+class PwpWorkflowEvent(PwpRecord):
+    object_id = models.UUIDField(db_index=True)
+    action = models.CharField(max_length=40)
+    from_status = models.CharField(max_length=24, blank=True)
+    to_status = models.CharField(max_length=24, blank=True)
+    comment = models.TextField(blank=True)

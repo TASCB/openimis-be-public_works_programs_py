@@ -13,6 +13,12 @@ DEFAULT_CONFIG = {
     "gql_work_attendance_create_perms": ["215002"],
     "gql_work_attendance_update_perms": ["215003"],
     "gql_work_attendance_delete_perms": ["215004"],
+    "gql_pwp_programme_manage_perms": ["215005"],
+    "gql_pwp_capture_perms": ["215006"],
+    "gql_pwp_paa_approve_perms": ["215010"],
+    "gql_pwp_tmu_approve_perms": ["215011"],
+    "gql_pwp_payroll_perms": ["215012"],
+    "gql_pwp_settings_manage_perms": ["215013"],
     # Attendance can only be recorded against projects in one of these statuses
     "work_attendance_allowed_project_statuses": ["IN_PROGRESS"],
 }
@@ -28,12 +34,18 @@ class PublicWorksProgramsConfig(AppConfig):
     gql_work_attendance_update_perms = None
     gql_work_attendance_delete_perms = None
     work_attendance_allowed_project_statuses = None
+    gql_pwp_programme_manage_perms = None
+    gql_pwp_capture_perms = None
+    gql_pwp_paa_approve_perms = None
+    gql_pwp_tmu_approve_perms = None
+    gql_pwp_payroll_perms = None
+    gql_pwp_settings_manage_perms = None
 
     def ready(self):
         from core.models import ModuleConfiguration
 
         cfg = ModuleConfiguration.get_or_default(self.name, DEFAULT_CONFIG)
-        self.__load_config(cfg)
+        self.__load_config({**DEFAULT_CONFIG, **cfg})
         post_save.connect(self._reload_module_config, sender=ModuleConfiguration, weak=False)
 
     def _reload_module_config(self, sender, instance, **kwargs):

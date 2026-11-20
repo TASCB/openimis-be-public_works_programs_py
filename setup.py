@@ -26,6 +26,7 @@ setup(
         'openimis-be-core',
         'openimis-be-individual',
         'openimis-be-social_protection',
+        'openimis-be-payroll',
     ],
     classifiers=[
         'Environment :: Web Environment',
