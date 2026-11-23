@@ -5,7 +5,7 @@ new menu entries. Each new right goes to exactly the roles holding the matching 
 
 * 215021 project activity search            <- 209001 project search
 * 215022-215024 project activity c/u/d      <- 209003 project update
-* 215012-215014 activity type c/u/d         <- 209002 project create
+* 215015-215017 activity type c/u/d         <- 209002 project create
 * 208001 activity type search (social_protection's own right, needed by the project form's activity picker)
                                             <- 209001 project search
 """
@@ -17,9 +17,9 @@ GRANTS = [
     (215022, 209003),
     (215023, 209003),
     (215024, 209003),
-    (215012, 209002),
-    (215013, 209002),
-    (215014, 209002),
+    (215015, 209002),
+    (215016, 209002),
+    (215017, 209002),
     (208001, 209001),
 ]
 # 208001 belongs to social_protection: never revoke it here

@@ -1,5 +1,13 @@
 # openIMIS Backend Public Works Programs module
 
+The module now also implements a household-first PWP workflow: defined programmes,
+above-cutoff PMT registration, web/mobile SPD capture, PAA → TMU approvals, monthly
+household attendance and native TASAFMIS payroll generation. The implementation
+is in `workflow_models.py`, `workflow.py`, and `workflow_schema.py`; deployment and
+role setup are documented in the TASAFMIS workspace's `docs/PWP_MODULE.md`.
+
+The following section describes the retained legacy individual attendance API.
+
 Cash-for-work support for openIMIS social protection. The module builds on
 `social_protection` rather than duplicating it:
 

@@ -175,3 +175,7 @@ class PaySheetLine(models.Model):
 class PaySheetMutation(UUIDModel, ObjectMutation):
     pay_sheet = models.ForeignKey(PaySheet, models.DO_NOTHING, related_name='mutations')
     mutation = models.ForeignKey(MutationLog, models.DO_NOTHING, related_name='pay_sheet')
+
+
+# Register the household-first workflow models with Django.
+from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster, PwpDailyAttendance, PwpWorkflowEvent)  # noqa: F401,E501

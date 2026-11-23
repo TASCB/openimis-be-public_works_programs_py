@@ -15,9 +15,9 @@ DEFAULT_CONFIG = {
     "gql_work_attendance_delete_perms": ["215004"],
     # Catalogue of activity types (social_protection Activity) that projects are classified with.
     # Searching it uses social_protection's own `activity` query and right (208001).
-    "gql_activity_type_create_perms": ["215012"],
-    "gql_activity_type_update_perms": ["215013"],
-    "gql_activity_type_delete_perms": ["215014"],
+    "gql_activity_type_create_perms": ["215015"],
+    "gql_activity_type_update_perms": ["215016"],
+    "gql_activity_type_delete_perms": ["215017"],
     # Activities carried out within a project (Programme -> Project -> Activity)
     "gql_project_activity_search_perms": ["215021"],
     "gql_project_activity_create_perms": ["215022"],
@@ -36,6 +36,12 @@ DEFAULT_CONFIG = {
     "pay_sheet_default_hours_per_day": 8,
     # Activities can only be added to / changed on projects in one of these statuses
     "project_activity_editable_project_statuses": ["PREPARATION", "IN_PROGRESS"],
+    "gql_pwp_programme_manage_perms": ["215005"],
+    "gql_pwp_capture_perms": ["215006"],
+    "gql_pwp_paa_approve_perms": ["215010"],
+    "gql_pwp_tmu_approve_perms": ["215011"],
+    "gql_pwp_payroll_perms": ["215012"],
+    "gql_pwp_settings_manage_perms": ["215013"],
     # Attendance can only be recorded against projects in one of these statuses
     "work_attendance_allowed_project_statuses": ["IN_PROGRESS"],
 }
@@ -66,6 +72,12 @@ class PublicWorksProgramsConfig(AppConfig):
     pay_sheet_default_hours_per_day = None
     project_activity_editable_project_statuses = None
     work_attendance_allowed_project_statuses = None
+    gql_pwp_programme_manage_perms = None
+    gql_pwp_capture_perms = None
+    gql_pwp_paa_approve_perms = None
+    gql_pwp_tmu_approve_perms = None
+    gql_pwp_payroll_perms = None
+    gql_pwp_settings_manage_perms = None
 
     def ready(self):
         from core.models import ModuleConfiguration
