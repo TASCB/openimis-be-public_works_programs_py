@@ -166,27 +166,70 @@ class SpdParticipantTest(TestCase):
         self.assertEqual(locations["pwpSpdLocations"]["locations"][0]["households"], 1)
 
 
-    def test_sectors_are_managed_and_only_active_ones_can_be_chosen(self):
-        from unittest.mock import patch
-        from core.models import User
-        created = execute(self.paa, "create_sector", {"code": "water", "name": "Water supply"})
-        self.assertEqual(created["code"], "WATER")
-        with self.assertRaisesMessage(ValidationError, "already uses this code or name"):
-            execute(self.paa, "create_sector", {"code": "W2", "name": "water supply"})
-        spd = self.spd(sector_id=created["id"], sector=None)
-        self.assertEqual(spd.sector.name, "Water supply")
-        execute(self.paa, "update_sector", {"id": created["id"], "code": "WATER", "name": "Water", "is_active": False})
+    def propose(self, **values):
+        return execute(self.paa, "propose_sector", values)
+
+    def review(self, change, decision="APPROVED", user=None, comment=""):
+        return execute(user or self.tmu, "review_sector_change", {"id": change["id"], "decision": decision,
+                                                                  "comment": comment})
+
+    def test_a_new_sector_exists_only_once_another_user_approves_it(self):
+        change = self.propose(code="water", name="Water supply", note="Boreholes")
+        self.assertFalse(PwpSector.objects.filter(code="WATER").exists())
+        with self.assertRaisesMessage(ValidationError, "proposes this code or name"):
+            self.propose(code="W2", name="water supply")
+        with self.assertRaisesMessage(ValidationError, "another user must review it"):
+            self.review(change, user=self.paa)
+        with self.assertRaisesMessage(ValidationError, "Explain what must change"):
+            self.review(change, "RETURNED")
+        approved = self.review(change)
+        sector = PwpSector.objects.get(pk=approved["sector_id"])
+        self.assertEqual((sector.code, sector.name, sector.is_active), ("WATER", "Water supply", True))
+        with self.assertRaisesMessage(ValidationError, "no longer awaiting review"):
+            self.review(change)
+
+    def test_edits_and_deactivation_wait_for_review_and_keep_existing_subprojects(self):
+        spd = self.spd(sector_id=str(self.sector.pk), sector=None)
+        change = self.propose(id=str(self.sector.pk), code="ROADS", name="Roads", is_active=False)
+        with self.assertRaisesMessage(ValidationError, "already awaiting review"):
+            self.propose(id=str(self.sector.pk), code="ROADS", name="Road works")
+        self.assertTrue(PwpSector.objects.get(pk=self.sector.pk).is_active)
+        self.review(change)
         with self.assertRaisesMessage(ValidationError, "Choose an active sector"):
-            self.spd(sector_id=created["id"], sector=None, name="Another")
+            self.spd(sector_id=str(self.sector.pk), sector=None, name="Another")
         spd.refresh_from_db()
-        self.assertEqual(spd.sector.name, "Water")  # existing subprojects keep their sector
-        listed = self.graphql("{ pwpSectors }")["pwpSectors"]["sectors"]
-        self.assertNotIn("Water", [sector["name"] for sector in listed])
-        everything = self.graphql("{ pwpSectors(includeInactive: true) }")["pwpSectors"]["sectors"]
-        self.assertEqual({sector["name"]: sector["used"] for sector in everything}["Water"], 1)
+        self.assertEqual(spd.sector_id, self.sector.pk)
+        with self.assertRaisesMessage(ValidationError, "Nothing was changed"):
+            self.propose(id=str(self.sector.pk), code="ROADS", name="Roads", is_active=False)
+        listed = self.graphql("{ pwpSectors }")["pwpSectors"]
+        self.assertNotIn("Roads", [sector["name"] for sector in listed["sectors"]])
+        everything = self.graphql("{ pwpSectors(includeInactive: true) }")["pwpSectors"]
+        self.assertEqual({sector["name"]: sector["used"] for sector in everything["sectors"]}["Roads"], 1)
+        self.assertEqual(everything["history"][0]["previous"]["is_active"], True)
+
+    def test_returned_and_withdrawn_changes_leave_the_list_alone(self):
+        change = self.propose(code="FOREST", name="Forestry")
+        pending = self.graphql("{ pwpSectors(includeInactive: true) }")["pwpSectors"]["pending"]
+        self.assertEqual([(item["kind"], item["own"]) for item in pending], [("NEW", True)])
+        self.review(change, "RETURNED", comment="Use Environment")
+        self.assertFalse(PwpSector.objects.filter(code="FOREST").exists())
+        again = self.propose(code="ENV", name="Environment")
+        with self.assertRaisesMessage(ValidationError, "Only the user who proposed"):
+            execute(self.tmu, "withdraw_sector_change", {"id": again["id"]})
+        execute(self.paa, "withdraw_sector_change", {"id": again["id"]})
+        self.assertFalse(PwpSector.objects.filter(code="ENV").exists())
+
+    def test_proposing_and_reviewing_need_their_own_rights(self):
+        from unittest.mock import patch
+        from django.core.exceptions import PermissionDenied
+        from core.models import User
         with patch.object(User, "has_perms", side_effect=lambda perms: "215013" not in perms):
-            with self.assertRaises(Exception):
-                execute(self.paa, "create_sector", {"code": "X", "name": "X"})
+            with self.assertRaises(PermissionDenied):
+                self.propose(code="X", name="X")
+        change = self.propose(code="X", name="X")
+        with patch.object(User, "has_perms", side_effect=lambda perms: "215009" not in perms):
+            with self.assertRaises(PermissionDenied):
+                self.review(change)
 
     def test_older_clients_may_name_the_sector(self):
         spd = self.spd(sector="roads")

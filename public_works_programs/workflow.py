@@ -15,7 +15,7 @@ from location.models import Location, LocationManager
 from .apps import PublicWorksProgramsConfig as Config
 from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster,
                               PwpDailyAttendance, PwpWorkflowEvent, PwpLocationChange, PwpParticipantList,
-                              PwpParticipant, PwpSector)
+                              PwpParticipant, PwpSector, PwpSectorChange)
 
 
 MAX_REGISTERED_HOUSEHOLDS = 75_000
@@ -461,24 +461,86 @@ def sector_for(data):
     return sector
 
 
-def save_sector(user, action, data):
+def _sector_values(sector):
+    return {"code": sector.code, "name": sector.name, "description": sector.description, "is_active": sector.is_active}
+
+
+def _check_sector_names(code, name, sector_id=None, change_id=None):
+    """No other sector, and no other pending proposal, uses the code or name."""
+    clash = Q(code__iexact=code) | Q(name__iexact=name)
+    if PwpSector.objects.filter(clash).exclude(pk=sector_id).exists():
+        raise ValidationError("Another sector already uses this code or name.")
+    pending = PwpSectorChange.objects.filter(clash, status=PwpSectorChange.PENDING)
+    pending = pending.exclude(sector_id=sector_id) if sector_id else pending
+    pending = pending.exclude(pk=change_id) if change_id else pending
+    if pending.exists():
+        raise ValidationError("A change awaiting review already proposes this code or name.")
+
+
+def propose_sector(user, data):
+    """Maker: propose a new sector (no `id`) or a change to one. Nothing changes until another user approves."""
     code = str(data.get("code") or "").strip().upper()
     name = str(data.get("name") or "").strip()
     if not code or not name:
         raise ValidationError("A sector needs a code and a name.")
     if len(code) > 32 or len(name) > 100:
         raise ValidationError("Keep the code to 32 characters and the name to 100.")
-    sector = PwpSector(created_by=user) if action == "create_sector" else \
-        PwpSector.objects.select_for_update().get(pk=data["id"])
-    if PwpSector.objects.filter(Q(code__iexact=code) | Q(name__iexact=name)).exclude(pk=sector.pk).exists():
-        raise ValidationError("Another sector already uses this code or name.")
-    sector.code, sector.name = code, name
-    sector.description = str(data.get("description") or "").strip()
-    sector.is_active = bool(data.get("is_active", True))
-    sector.full_clean()
-    sector.save()
-    event(user, sector, action, comment=f"{code} · {name}{'' if sector.is_active else ' (inactive)'}")
-    return {"id": str(sector.pk), "code": sector.code, "name": sector.name, "is_active": sector.is_active}
+    values = {"code": code, "name": name, "description": str(data.get("description") or "").strip(),
+              "is_active": bool(data.get("is_active", True))}
+    sector = None
+    if data.get("id"):
+        sector = PwpSector.objects.select_for_update().get(pk=data["id"])
+        if sector.changes.filter(status=PwpSectorChange.PENDING).exists():
+            raise ValidationError("A change to this sector is already awaiting review.")
+        if _sector_values(sector) == values:
+            raise ValidationError("Nothing was changed.")
+    elif not values["is_active"]:
+        raise ValidationError("A new sector starts active.")
+    _check_sector_names(code, name, sector.pk if sector else None)
+    change = PwpSectorChange.objects.create(created_by=user, sector=sector, note=str(data.get("note") or "").strip(),
+                                            previous=_sector_values(sector) if sector else None, **values)
+    event(user, change, "propose_sector", comment=change.note)
+    return {"id": str(change.pk), "status": change.status}
+
+
+def review_sector_change(user, data):
+    """Checker: approve (the sector is created or updated) or return with comments."""
+    change = PwpSectorChange.objects.select_for_update().get(pk=data["id"])
+    if change.status != PwpSectorChange.PENDING:
+        raise ValidationError("This change is no longer awaiting review.")
+    if change.created_by_id == user.pk:
+        raise ValidationError("You proposed this change, so another user must review it.")
+    decision, comment = data.get("decision"), str(data.get("comment") or "").strip()
+    if decision not in (PwpSectorChange.APPROVED, PwpSectorChange.RETURNED):
+        raise ValidationError("Choose APPROVED or RETURNED.")
+    if decision == PwpSectorChange.RETURNED and not comment:
+        raise ValidationError("Explain what must change before returning it.")
+    if decision == PwpSectorChange.APPROVED:
+        _check_sector_names(change.code, change.name, change.sector_id, change.pk)
+        sector = PwpSector.objects.select_for_update().get(pk=change.sector_id) if change.sector_id \
+            else PwpSector(created_by=change.created_by)
+        sector.code, sector.name, sector.description, sector.is_active = (
+            change.code, change.name, change.description, change.is_active)
+        sector.full_clean()
+        sector.save()
+        change.sector = sector
+    change.status, change.reviewed_by, change.reviewed_at, change.review_comment = (
+        decision, user, timezone.now(), comment)
+    change.save()
+    event(user, change, "review_sector", PwpSectorChange.PENDING, comment)
+    return {"id": str(change.pk), "status": change.status, "sector_id": str(change.sector_id) if change.sector_id else None}
+
+
+def withdraw_sector_change(user, data):
+    change = PwpSectorChange.objects.select_for_update().get(pk=data["id"])
+    if change.status != PwpSectorChange.PENDING:
+        raise ValidationError("This change is no longer awaiting review.")
+    if change.created_by_id != user.pk:
+        raise ValidationError("Only the user who proposed a change can withdraw it.")
+    change.status = PwpSectorChange.WITHDRAWN
+    change.save()
+    event(user, change, "withdraw_sector", PwpSectorChange.PENDING)
+    return {"id": str(change.pk), "status": change.status}
 
 
 def worker_for(enrollment, worker_id, work_date):
@@ -513,7 +575,8 @@ def execute(user, action, data):
         "paa_spd": "gql_pwp_paa_approve_perms", "tmu_spd": "gql_pwp_tmu_approve_perms",
         "paa_muster": "gql_pwp_paa_approve_perms", "tmu_muster": "gql_pwp_tmu_approve_perms",
         "save_participants": "gql_pwp_capture_perms", "submit_participants": "gql_pwp_capture_perms",
-        "create_sector": "gql_pwp_settings_manage_perms", "update_sector": "gql_pwp_settings_manage_perms",
+        "propose_sector": "gql_pwp_settings_manage_perms", "withdraw_sector_change": "gql_pwp_settings_manage_perms",
+        "review_sector_change": "gql_pwp_sector_approve_perms",
         "paa_participants": "gql_pwp_paa_approve_perms", "tmu_participants": "gql_pwp_tmu_approve_perms",
     }
     if action not in permissions:
@@ -752,8 +815,12 @@ def execute(user, action, data):
         obj.save()
         event(user, obj, action, previous, data.get("comment", ""))
         return {"id": str(obj.pk), "status": obj.status}
-    elif action in ("create_sector", "update_sector"):
-        return save_sector(user, action, data)
+    elif action == "propose_sector":
+        return propose_sector(user, data)
+    elif action == "review_sector_change":
+        return review_sector_change(user, data)
+    elif action == "withdraw_sector_change":
+        return withdraw_sector_change(user, data)
     elif action in ("save_participants", "submit_participants"):
         spd = scoped(PwpSpd.objects.select_for_update(), user).get(pk=data["spd_id"])
         if spd.status != "APPROVED":

@@ -11,7 +11,8 @@ from location.models import Location
 from .apps import PublicWorksProgramsConfig as Config
 from .workflow import (WORKING_AGE, age_on, busy_elsewhere, location_label, operating_locations, programme_for,
                        require, scoped, spd_households, under)
-from .workflow_models import PwpParticipant, PwpParticipantList, PwpProgramme, PwpSector, PwpSpd, PwpWorkflowEvent
+from .workflow_models import (PwpParticipant, PwpParticipantList, PwpProgramme, PwpSector, PwpSectorChange, PwpSpd,
+                              PwpWorkflowEvent)
 from .workflow_schema import _households_with_members, _page, _place, _user_name
 
 STATUSES = ("PAA_REVIEW", "TMU_REVIEW", "APPROVED", "RETURNED")
@@ -63,6 +64,17 @@ def _event_row(event, names):
             "by": _user_name(event.created_by), "at": event.created_at.isoformat()}
 
 
+def _sector_change(change, user):
+    proposed = {"code": change.code, "name": change.name, "description": change.description, "is_active": change.is_active}
+    return {"id": str(change.pk), "sector_id": str(change.sector_id) if change.sector_id else None,
+            "kind": "EDIT" if change.previous else "NEW", "proposed": proposed, "previous": change.previous,
+            "note": change.note, "status": change.status, "own": change.created_by_id == user.pk,
+            "submitted_by": _user_name(change.created_by), "submitted_at": change.created_at.isoformat(),
+            "reviewed_by": _user_name(change.reviewed_by) if change.reviewed_by_id else None,
+            "reviewed_at": change.reviewed_at.isoformat() if change.reviewed_at else None,
+            "review_comment": change.review_comment}
+
+
 class PwpSubprojectQuery(graphene.ObjectType):
     pwp_spds = GenericScalar(programme_id=graphene.UUID(), search=graphene.String(), status=graphene.String(),
                              sector_id=graphene.UUID(), first=graphene.Int(), offset=graphene.Int(),
@@ -86,10 +98,21 @@ class PwpSubprojectQuery(graphene.ObjectType):
         sectors = PwpSector.objects.annotate(used=Count("spds")).order_by("name")
         if not include_inactive:
             sectors = sectors.filter(is_active=True)
-        return {"sectors": [{"id": str(sector.pk), "code": sector.code, "name": sector.name,
-                             "description": sector.description, "is_active": sector.is_active, "used": sector.used,
-                             "updated_at": sector.updated_at.isoformat()} for sector in sectors],
-                "permissions": {"manage": user.has_perms(Config.gql_pwp_settings_manage_perms)}}
+        manage = user.has_perms(Config.gql_pwp_settings_manage_perms)
+        review = user.has_perms(Config.gql_pwp_sector_approve_perms)
+        result = {"sectors": [{"id": str(sector.pk), "code": sector.code, "name": sector.name,
+                               "description": sector.description, "is_active": sector.is_active, "used": sector.used,
+                               "updated_at": sector.updated_at.isoformat()} for sector in sectors],
+                  "permissions": {"manage": manage, "review": review}}
+        if include_inactive and (manage or review):
+            changes = PwpSectorChange.objects.select_related("created_by", "reviewed_by").order_by("-created_at")
+            result["pending"] = [_sector_change(change, user) for change in changes.filter(status=PwpSectorChange.PENDING)]
+            result["history"] = [_sector_change(change, user) for change in
+                                 changes.exclude(status=PwpSectorChange.PENDING)[:50]]
+            pending_ids = {change["sector_id"] for change in result["pending"]}
+            for sector in result["sectors"]:
+                sector["pending"] = sector["id"] in pending_ids
+        return result
 
     def resolve_pwp_spds(self, info, programme_id=None, search=None, status=None, sector_id=None, first=None,
                          offset=None):

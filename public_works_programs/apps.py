@@ -42,6 +42,8 @@ DEFAULT_CONFIG = {
     "gql_pwp_tmu_approve_perms": ["215011"],
     "gql_pwp_payroll_perms": ["215012"],
     "gql_pwp_settings_manage_perms": ["215013"],
+    # Sectors, maker-checker: settings managers propose (215013), another user approves or returns
+    "gql_pwp_sector_approve_perms": ["215009"],
     # Programme operating locations, maker-checker: one user proposes, another approves or returns
     "gql_pwp_location_submit_perms": ["215007"],
     "gql_pwp_location_approve_perms": ["215008"],
@@ -81,6 +83,7 @@ class PublicWorksProgramsConfig(AppConfig):
     gql_pwp_tmu_approve_perms = None
     gql_pwp_payroll_perms = None
     gql_pwp_settings_manage_perms = None
+    gql_pwp_sector_approve_perms = None
     gql_pwp_location_submit_perms = None
     gql_pwp_location_approve_perms = None
 

@@ -165,3 +165,30 @@ class PwpLocationChange(PwpRecord):
     class Meta:
         constraints = [models.UniqueConstraint(fields=["programme"], condition=models.Q(status="PENDING"),
                                                name="pwp_one_pending_location_change")]
+
+
+class PwpSectorChange(PwpRecord):
+    """A proposed new sector or a proposed edit of one (maker), approved or returned by another user (checker).
+
+    The sector list changes only when a proposal is approved.
+    """
+    PENDING, APPROVED, RETURNED, WITHDRAWN = "PENDING", "APPROVED", "RETURNED", "WITHDRAWN"
+    STATUSES = [(PENDING, "Pending review"), (APPROVED, "Approved"), (RETURNED, "Returned"), (WITHDRAWN, "Withdrawn")]
+
+    # empty for a proposed new sector; set on approval
+    sector = models.ForeignKey(PwpSector, null=True, blank=True, on_delete=models.PROTECT, related_name="changes")
+    code = models.CharField(max_length=32)
+    name = models.CharField(max_length=100)
+    description = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
+    # what the sector was when the change was proposed, so reviewers see what changes
+    previous = models.JSONField(null=True, blank=True)
+    note = models.TextField(blank=True)
+    status = models.CharField(max_length=16, choices=STATUSES, default=PENDING)
+    reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_comment = models.TextField(blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["sector"], condition=models.Q(status="PENDING"),
+                                               name="pwp_one_pending_sector_change")]
