@@ -12,7 +12,8 @@ from individual.models import Group, Individual, GroupIndividual
 from location.test_helpers import create_test_village
 from payroll.models import BenefitConsumption, Payroll
 from public_works_programs.workflow import execute, pmt_eligible
-from public_works_programs.workflow_models import PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster, PwpDailyAttendance
+from public_works_programs.workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd,
+    PwpMuster, PwpDailyAttendance, PwpParticipantList, PwpParticipant)
 from public_works_programs.schema import Query, Mutation
 
 
@@ -76,7 +77,18 @@ class PwpWorkflowTest(TestCase):
         result = self.capture()
         execute(self.paa, "paa_spd", {"id": result["id"], "decision": "APPROVED"})
         execute(self.tmu, "tmu_spd", {"id": result["id"], "decision": "APPROVED"})
-        return PwpSpd.objects.get(pk=result["id"])
+        spd = PwpSpd.objects.get(pk=result["id"])
+        self.listed(spd)
+        return spd
+
+    def listed(self, spd, people=None):
+        """An approved participant list straight in the database, for tests about what comes after it."""
+        participant_list = PwpParticipantList.objects.create(created_by=self.paa, spd=spd, status="APPROVED")
+        enrollment = PwpHousehold.objects.filter(programme=spd.programme, household=self.group).first()
+        for person in (people or [self.worker]) if enrollment else []:
+            PwpParticipant.objects.create(created_by=self.paa, participant_list=participant_list,
+                                          enrollment=enrollment, individual=person)
+        return participant_list
 
     def muster(self):
         spd = self.approved_spd()
@@ -480,6 +492,7 @@ class PwpWorkflowTest(TestCase):
             location=self.location, pmt_cutoff="11.01", start_date=self.programme.start_date, end_date=self.day)
         spd = PwpSpd.objects.create(created_by=self.paa, programme=other, name="Another worksite", location=self.location,
             sector="Roads", start_date=other.start_date, end_date=self.day, budget="10000", capture_source="WEB", status="APPROVED")
+        self.listed(spd)
         with self.assertRaises(ValidationError):
             execute(self.paa, "create_muster", {"spd_id": spd.pk, "year": self.day.year, "month": self.day.month})
         execute(self.paa, "update_wage_settings", {"programme_id": other.pk, "daily_wage": "5500"})

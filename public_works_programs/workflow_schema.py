@@ -14,7 +14,7 @@ from .workflow import (LINEAGE, LOCATION_TYPES, MAX_REGISTERED_HOUSEHOLDS, WORKI
                        assigned_locations, execute, household_cutoff, location_label, pmt_eligible, programme_for,
                        registration_paas, require, scoped, today, under, with_disability_flag, with_eligible_member)
 from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster,
-                              PwpWorkflowEvent, PwpLocationChange)
+                              PwpWorkflowEvent, PwpLocationChange, PwpParticipant)
 
 
 def row(obj, fields):
@@ -140,6 +140,16 @@ class PwpWorkflowQuery(graphene.ObjectType):
             muster = scoped(PwpMuster.objects.filter(spd__programme=programme), user, "spd__location").get(pk=muster_id)
             result["attendance"] = [row(a, "enrollment_id worker_id work_date present") for a in muster.attendance.order_by("work_date", "enrollment_id")]
             result["muster"] = row(muster, "spd_id year month maximum_days maximum_monthly_days maximum_total_days daily_wage status payroll_id")
+            # who can be marked present: the members on the SPD's approved participant list, by household
+            listed = {}
+            for participant in PwpParticipant.objects.filter(
+                    participant_list__spd_id=muster.spd_id, participant_list__status="APPROVED",
+            ).select_related("individual", "enrollment__household").order_by(
+                    "enrollment__household__code", "individual__last_name", "individual__first_name"):
+                entry = listed.setdefault(participant.enrollment_id, {
+                    "id": str(participant.enrollment_id), "code": participant.enrollment.household.code, "workers": []})
+                entry["workers"].append(row(participant.individual, "first_name last_name dob"))
+            result["participants"] = list(listed.values())
         object_ids = [programme.pk]
         if spd_id:
             object_ids.append(spds.get(pk=spd_id).pk)

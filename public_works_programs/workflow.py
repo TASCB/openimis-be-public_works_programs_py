@@ -14,7 +14,8 @@ from individual.models import Group, GroupIndividual
 from location.models import Location, LocationManager
 from .apps import PublicWorksProgramsConfig as Config
 from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster,
-                              PwpDailyAttendance, PwpWorkflowEvent, PwpLocationChange)
+                              PwpDailyAttendance, PwpWorkflowEvent, PwpLocationChange, PwpParticipantList,
+                              PwpParticipant)
 
 
 MAX_REGISTERED_HOUSEHOLDS = 75_000
@@ -361,6 +362,92 @@ def programme_for(user, pk, lock=False):
     return programme
 
 
+def inside_operating_locations(programme, location):
+    """The location is, or lies beneath, one of the programme's approved working PAAs."""
+    return any(within(location, paa.pk) for paa in operating_locations(programme))
+
+
+def spd_households(spd):
+    """The programme's active households at or below the SPD's location: a village SPD gets that village, a ward SPD
+    every village in the ward. These are the only households an SPD can take participants from."""
+    return PwpHousehold.objects.filter(
+        under([spd.location_id], "household__location"), programme_id=spd.programme_id, household__is_deleted=False,
+        beneficiary__is_deleted=False, beneficiary__status="ACTIVE")
+
+
+def can_work(person, day):
+    """Aged 18-65 on `day` with no recorded disability."""
+    age = age_on(person.dob, day)
+    return age is not None and WORKING_AGE[0] <= age <= WORKING_AGE[1] and not has_disability(person.json_ext)
+
+
+def busy_elsewhere(spd, individual_ids):
+    """Members already on another SPD's participant list of the same programme whose dates overlap this SPD's:
+    {individual id: that SPD's name}. A household may send different members to several SPDs, a member only one."""
+    taken = PwpParticipant.objects.filter(
+        individual_id__in=list(individual_ids), participant_list__spd__programme_id=spd.programme_id,
+        participant_list__spd__start_date__lte=spd.end_date, participant_list__spd__end_date__gte=spd.start_date,
+    ).exclude(participant_list__spd=spd).values_list("individual_id", "participant_list__spd__name")
+    return {individual_id: name for individual_id, name in taken}
+
+
+def save_participants(user, spd, participant_list, selections):
+    """Replace the draft list with `selections`: [{enrollment_id, member_ids}], one entry per household."""
+    if not isinstance(selections, list) or len(selections) > 5000:
+        raise ValidationError("Provide the selected households as a list of at most 5,000.")
+    enrollments = {str(item.pk): item for item in spd_households(spd).select_related("household").filter(
+        pk__in=[str(entry.get("enrollment_id")) for entry in selections if isinstance(entry, dict)])}
+    rows, seen = [], set()
+    for entry in selections:
+        enrollment = enrollments.get(str(entry.get("enrollment_id"))) if isinstance(entry, dict) else None
+        if enrollment is None:
+            raise ValidationError("Select households from the programme households at this SPD's location.")
+        member_ids = entry.get("member_ids")
+        if not isinstance(member_ids, list) or not member_ids:
+            raise ValidationError(f"Choose at least one member of household {enrollment.household.code}.")
+        members = {str(m.individual_id): m.individual for m in GroupIndividual.objects.select_related("individual").filter(
+            group_id=enrollment.household_id, individual_id__in=[str(pk) for pk in member_ids], is_deleted=False,
+            individual__is_deleted=False)}
+        for member_id in member_ids:
+            person = members.get(str(member_id))
+            if person is None:
+                raise ValidationError(f"A selected person is not a member of household {enrollment.household.code}.")
+            if person.pk in seen:
+                raise ValidationError("Select each member once.")
+            if not can_work(person, spd.start_date):
+                raise ValidationError(f"{person.first_name} {person.last_name} must be aged 18-65 on the SPD start date "
+                                      f"with no recorded disability.")
+            seen.add(person.pk)
+            rows.append(PwpParticipant(created_by=user, participant_list=participant_list, enrollment=enrollment,
+                                       individual=person))
+    busy = busy_elsewhere(spd, seen)
+    if busy:
+        person = next(row.individual for row in rows if row.individual_id in busy)
+        raise ValidationError(f"{person.first_name} {person.last_name} already works on {busy[person.pk]} in the same "
+                              f"period.")
+    participant_list.participants.all().delete()
+    PwpParticipant.objects.bulk_create(rows)
+    return len(rows)
+
+
+def check_participants(spd, participant_list):
+    """Before review: the list is not empty and every member still qualifies (programme status, age, other SPDs)."""
+    participants = list(participant_list.participants.select_related("individual", "enrollment__beneficiary"))
+    if not participants:
+        raise ValidationError("Register at least one participant before submitting the list.")
+    active = set(spd_households(spd).values_list("pk", flat=True))
+    for participant in participants:
+        person = participant.individual
+        if participant.enrollment_id not in active:
+            raise ValidationError(f"The household of {person.first_name} {person.last_name} is no longer an active "
+                                  f"programme household here. Save the list again.")
+        if person.is_deleted or not can_work(person, spd.start_date):
+            raise ValidationError(f"{person.first_name} {person.last_name} no longer qualifies. Save the list again.")
+    busy = busy_elsewhere(spd, [participant.individual_id for participant in participants])
+    if busy:
+        raise ValidationError("Some participants now work on another SPD in the same period. Save the list again.")
+
+
 def worker_for(enrollment, worker_id, work_date):
     membership = GroupIndividual.objects.select_related("individual").filter(
         group_id=enrollment.household_id, individual_id=worker_id, is_deleted=False,
@@ -392,6 +479,8 @@ def execute(user, action, data):
         "submit_muster": "gql_pwp_capture_perms", "generate_payroll": "gql_pwp_payroll_perms",
         "paa_spd": "gql_pwp_paa_approve_perms", "tmu_spd": "gql_pwp_tmu_approve_perms",
         "paa_muster": "gql_pwp_paa_approve_perms", "tmu_muster": "gql_pwp_tmu_approve_perms",
+        "save_participants": "gql_pwp_capture_perms", "submit_participants": "gql_pwp_capture_perms",
+        "paa_participants": "gql_pwp_paa_approve_perms", "tmu_participants": "gql_pwp_tmu_approve_perms",
     }
     if action not in permissions:
         raise ValidationError("Unknown PWP action.")
@@ -582,9 +671,11 @@ def execute(user, action, data):
             return {"id": str(existing.pk), "status": existing.status}
         location = scoped(Location.objects.filter(validity_to__isnull=True), user, "pk").get(pk=data["location_id"])
         start, end = date(data["start_date"]), date(data["end_date"])
-        if not within(location, programme.location_id) or not programme.start_date <= start <= end <= programme.end_date:
-            raise ValidationError("SPD location and dates must fall within the programme.")
-        if not programme.households.filter(household__location=location).exists():
+        if not inside_operating_locations(programme, location):
+            raise ValidationError("The SPD location must be inside one of the programme's approved working PAAs.")
+        if not programme.start_date <= start <= end <= programme.end_date:
+            raise ValidationError("SPD dates must fall within the programme.")
+        if not programme.households.filter(under([location.pk], "household__location")).exists():
             raise ValidationError("Register programme households at the SPD location before capturing SPDs.")
         source = data.get("capture_source", "WEB")
         if source not in ("WEB", "MOBILE") or not str(data.get("name", "")).strip() or not str(data.get("sector", "")).strip():
@@ -622,10 +713,40 @@ def execute(user, action, data):
         obj.save()
         event(user, obj, action, previous, data.get("comment", ""))
         return {"id": str(obj.pk), "status": obj.status}
+    elif action in ("save_participants", "submit_participants"):
+        spd = scoped(PwpSpd.objects.select_for_update(), user).get(pk=data["spd_id"])
+        if spd.status != "APPROVED":
+            raise ValidationError("PAA and TMU must approve the SPD before participants are registered.")
+        programme_for(user, spd.programme_id)
+        participant_list, _ = PwpParticipantList.objects.get_or_create(spd=spd, defaults={"created_by": user})
+        participant_list = PwpParticipantList.objects.select_for_update().get(pk=participant_list.pk)
+        if participant_list.status not in PwpParticipantList.EDITABLE:
+            raise ValidationError("The participant list is under review or approved and cannot be changed.")
+        previous = participant_list.status
+        if action == "save_participants":
+            count = save_participants(user, spd, participant_list, data.get("selections"))
+            participant_list.save()
+            event(user, participant_list, action, previous, f"{count} participants")
+            return {"id": str(participant_list.pk), "status": participant_list.status, "participants": count}
+        check_participants(spd, participant_list)
+        participant_list.status = PwpParticipantList.PAA_REVIEW
+        participant_list.save()
+        event(user, participant_list, action, previous, data.get("comment", ""))
+        return {"id": str(participant_list.pk), "status": participant_list.status}
+    elif action in ("paa_participants", "tmu_participants"):
+        participant_list = scoped(PwpParticipantList.objects.select_for_update(), user, "spd__location").get(
+            spd_id=data["spd_id"])
+        previous = participant_list.status
+        approve(user, participant_list, action.startswith("paa"), data)
+        participant_list.save()
+        event(user, participant_list, action, previous, data.get("comment", ""))
+        return {"id": str(participant_list.pk), "status": participant_list.status}
     elif action == "create_muster":
         spd = scoped(PwpSpd.objects.select_for_update(), user).get(pk=data["spd_id"])
         if spd.status != "APPROVED":
             raise ValidationError("PAA and TMU must approve SPDs before attendance can start.")
+        if not PwpParticipantList.objects.filter(spd=spd, status=PwpParticipantList.APPROVED).exists():
+            raise ValidationError("Approve the SPD's participant list before creating muster rolls.")
         year, month = int(data["year"]), int(data["month"])
         if not 2020 <= year <= 2100 or not 1 <= month <= 12:
             raise ValidationError("Select a valid attendance month and year.")
@@ -663,16 +784,26 @@ def execute(user, action, data):
             if not isinstance(entries, list) or not entries or len(entries) > 500:
                 raise ValidationError("Provide between 1 and 500 household attendance entries.")
             seen = set()
+            listed = {}
+            for enrollment_id, individual_id in PwpParticipant.objects.filter(
+                    participant_list__spd=obj.spd, participant_list__status=PwpParticipantList.APPROVED,
+            ).values_list("enrollment_id", "individual_id"):
+                listed.setdefault(enrollment_id, set()).add(individual_id)
             for entry in entries:
                 enrollment = PwpHousehold.objects.select_related("household").get(
-                    pk=entry["enrollment_id"], programme_id=obj.spd.programme_id,
-                    household__location_id=obj.spd.location_id, household__is_deleted=False,
+                    pk=entry["enrollment_id"], programme_id=obj.spd.programme_id, household__is_deleted=False,
                     beneficiary__is_deleted=False, beneficiary__status="ACTIVE")
+                if enrollment.pk not in listed:
+                    raise ValidationError(f"Household {enrollment.household.code} is not on this SPD's approved "
+                                          f"participant list.")
                 if enrollment.pk in seen or not isinstance(entry.get("present"), bool):
                     raise ValidationError("Provide each household once and mark present or absent.")
                 seen.add(enrollment.pk)
                 present = entry["present"]
                 worker = worker_for(enrollment, entry.get("worker_id"), day) if present else None
+                if present and worker.pk not in listed[enrollment.pk]:
+                    raise ValidationError(f"{worker.first_name} {worker.last_name} is not a registered participant of "
+                                          f"this SPD.")
                 other = PwpDailyAttendance.objects.filter(enrollment=enrollment, present=True).exclude(muster=obj, work_date=day)
                 if present:
                     if other.filter(work_date=day).exists():

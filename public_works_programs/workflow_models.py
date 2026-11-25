@@ -85,6 +85,31 @@ class PwpMuster(PwpRecord):
         constraints = [models.UniqueConstraint(fields=["spd", "year", "month"], name="pwp_unique_spd_month")]
 
 
+class PwpParticipantList(PwpRecord):
+    """Who works on an SPD: members of the programme's registered households at the SPD's location.
+
+    Drafted by a facilitator, then approved by PAA and TMU (like the SPD and its musters); only an approved list
+    lets muster rolls be created, and only its members can be marked present.
+    """
+    DRAFT, PAA_REVIEW, TMU_REVIEW, APPROVED, RETURNED = "DRAFT", "PAA_REVIEW", "TMU_REVIEW", "APPROVED", "RETURNED"
+    EDITABLE = (DRAFT, RETURNED)
+
+    spd = models.OneToOneField(PwpSpd, on_delete=models.PROTECT, related_name="participant_list")
+    status = models.CharField(max_length=24, default=DRAFT)
+    paa_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    tmu_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+
+
+class PwpParticipant(PwpRecord):
+    """A household member registered to work on an SPD; the household is inherited from the programme."""
+    participant_list = models.ForeignKey(PwpParticipantList, on_delete=models.CASCADE, related_name="participants")
+    enrollment = models.ForeignKey(PwpHousehold, on_delete=models.PROTECT, related_name="spd_participants")
+    individual = models.ForeignKey("individual.Individual", on_delete=models.PROTECT, related_name="+")
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["participant_list", "individual"], name="pwp_unique_spd_participant")]
+
+
 class PwpDailyAttendance(PwpRecord):
     muster = models.ForeignKey(PwpMuster, on_delete=models.PROTECT, related_name="attendance")
     enrollment = models.ForeignKey(PwpHousehold, on_delete=models.PROTECT)

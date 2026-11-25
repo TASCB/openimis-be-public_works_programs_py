@@ -1,0 +1,213 @@
+"""Read side of the subproject (SPD) pages: the list, one SPD with its steps, and the programme households it can
+take participants from."""
+import datetime
+
+import graphene
+from django.db.models import Count, Q
+from graphene.types.generic import GenericScalar
+from individual.models import Group
+from location.models import Location
+
+from .apps import PublicWorksProgramsConfig as Config
+from .workflow import (WORKING_AGE, age_on, busy_elsewhere, location_label, operating_locations, programme_for,
+                       require, scoped, spd_households, under)
+from .workflow_models import PwpMuster, PwpParticipant, PwpParticipantList, PwpProgramme, PwpSpd, PwpWorkflowEvent
+from .workflow_schema import _households_with_members, _page, _place, _user_name
+
+STATUSES = ("PAA_REVIEW", "TMU_REVIEW", "APPROVED", "RETURNED")
+
+
+def _permissions(user):
+    return {name: user.has_perms(getattr(Config, key)) for name, key in {
+        "capture": "gql_pwp_capture_perms", "paa": "gql_pwp_paa_approve_perms", "tmu": "gql_pwp_tmu_approve_perms",
+        "payroll": "gql_pwp_payroll_perms", "settings": "gql_pwp_settings_manage_perms"}.items()}
+
+
+def _step(spd, participant_status, musters):
+    """Where the SPD is in its flow: 1 SPD review, 2 participants, 3 list review, 4 attendance."""
+    if spd.status != "APPROVED":
+        return 1
+    if participant_status in (None, PwpParticipantList.DRAFT, PwpParticipantList.RETURNED):
+        return 2
+    if participant_status != PwpParticipantList.APPROVED:
+        return 3
+    return 4
+
+
+def _spd_row(spd):
+    participant_list = getattr(spd, "participant_list", None) if hasattr(spd, "participant_list") else None
+    participant_status = participant_list.status if participant_list else None
+    musters = getattr(spd, "muster_count", None)
+    return {
+        "id": str(spd.pk), "name": spd.name, "sector": spd.sector, "status": spd.status,
+        "programme": {"id": str(spd.programme_id), "code": spd.programme.code, "name": spd.programme.name},
+        "location_id": spd.location_id, "location": location_label(spd.location), "place": _place(spd.location),
+        "start_date": str(spd.start_date), "end_date": str(spd.end_date), "budget": str(spd.budget),
+        "participant_status": participant_status,
+        "participants": getattr(spd, "participant_count", None),
+        "musters": musters, "step": _step(spd, participant_status, musters),
+        "created_at": spd.created_at.isoformat(),
+    }
+
+
+def _with_counts(spds):
+    return spds.select_related("programme", "location__parent__parent__parent", "participant_list").annotate(
+        participant_count=Count("participant_list__participants", distinct=True),
+        muster_count=Count("musters", distinct=True))
+
+
+def _event_row(event, names):
+    return {"id": str(event.pk), "object": names.get(event.object_id, ""), "action": event.action,
+            "from_status": event.from_status, "to_status": event.to_status, "comment": event.comment,
+            "by": _user_name(event.created_by), "at": event.created_at.isoformat()}
+
+
+class PwpSubprojectQuery(graphene.ObjectType):
+    pwp_spds = GenericScalar(programme_id=graphene.UUID(), search=graphene.String(), status=graphene.String(),
+                             first=graphene.Int(), offset=graphene.Int(),
+                             description="SPDs of the user's area, newest first, with their participant and muster counts.")
+    pwp_spd = GenericScalar(spd_id=graphene.UUID(required=True))
+    pwp_spd_candidates = GenericScalar(
+        spd_id=graphene.UUID(required=True), search=graphene.String(), first=graphene.Int(), offset=graphene.Int(),
+        description="The programme's active households at or below the SPD's location, with their members: who can "
+                    "work on the SPD start date, who is already on this list and who works on another SPD then.")
+    pwp_spd_locations = GenericScalar(
+        programme_id=graphene.UUID(required=True),
+        description="Wards and villages inside the programme's approved working PAAs that hold registered programme "
+                    "households: where an SPD can be captured.")
+
+    def resolve_pwp_spds(self, info, programme_id=None, search=None, status=None, first=None, offset=None):
+        user = info.context.user
+        require(user, "gql_work_attendance_search_perms")
+        first, offset = _page(first, offset)
+        spds = scoped(PwpSpd.objects.filter(programme__is_active=True), user)
+        if programme_id:
+            spds = spds.filter(programme_id=programme_id)
+        if search:
+            spds = spds.filter(Q(name__icontains=search) | Q(sector__icontains=search)
+                               | Q(location__name__icontains=search))
+        if status == "PARTICIPANTS":
+            spds = spds.filter(status="APPROVED").exclude(participant_list__status__in=[
+                PwpParticipantList.PAA_REVIEW, PwpParticipantList.TMU_REVIEW, PwpParticipantList.APPROVED])
+        elif status == "ATTENDANCE":
+            spds = spds.filter(participant_list__status=PwpParticipantList.APPROVED)
+        elif status in STATUSES:
+            spds = spds.filter(status=status)
+        total = spds.count()
+        page = _with_counts(spds).order_by("-created_at", "pk")[offset:offset + first]
+        programmes = scoped(PwpProgramme.objects.filter(is_active=True), user).order_by("name")
+        return {"total_count": total, "spds": [_spd_row(spd) for spd in page],
+                "programmes": [{"id": str(p.pk), "code": p.code, "name": p.name,
+                                "start_date": str(p.start_date), "end_date": str(p.end_date)} for p in programmes[:200]],
+                "permissions": _permissions(user)}
+
+    def resolve_pwp_spd(self, info, spd_id):
+        user = info.context.user
+        require(user, "gql_work_attendance_search_perms")
+        spd = _with_counts(scoped(PwpSpd.objects.all(), user)).get(pk=spd_id)
+        result = _spd_row(spd)
+        result.update(description=spd.description, details=spd.details, capture_source=spd.capture_source,
+                      submitted_by=_user_name(spd.created_by),
+                      paa_approved_by=_user_name(spd.paa_approved_by) if spd.paa_approved_by_id else None,
+                      tmu_approved_by=_user_name(spd.tmu_approved_by) if spd.tmu_approved_by_id else None,
+                      permissions=_permissions(user), own=spd.created_by_id == user.pk)
+        result["programme"].update(paas=[location_label(paa) for paa in operating_locations(spd.programme)],
+                                   start_date=str(spd.programme.start_date), end_date=str(spd.programme.end_date))
+        participant_list = PwpParticipantList.objects.filter(spd=spd).first()
+        households = []
+        if participant_list:
+            participants = list(participant_list.participants.select_related(
+                "individual", "enrollment__household__location__parent__parent__parent").order_by(
+                "enrollment__household__code", "individual__last_name", "individual__first_name"))
+            by_household = {}
+            for participant in participants:
+                household = participant.enrollment.household
+                entry = by_household.setdefault(participant.enrollment_id, {
+                    "enrollment_id": str(participant.enrollment_id), "code": household.code,
+                    "place": _place(household.location), "members": []})
+                person = participant.individual
+                entry["members"].append({"id": str(person.pk), "first_name": person.first_name,
+                                         "last_name": person.last_name, "gender": (person.json_ext or {}).get("gender") or "",
+                                         "age": age_on(person.dob, spd.start_date)})
+            households = list(by_household.values())
+        result["participant_list"] = None if participant_list is None else {
+            "id": str(participant_list.pk), "status": participant_list.status, "households": households,
+            "paa_approved_by": _user_name(participant_list.paa_approved_by) if participant_list.paa_approved_by_id else None,
+            "tmu_approved_by": _user_name(participant_list.tmu_approved_by) if participant_list.tmu_approved_by_id else None,
+            "own": participant_list.created_by_id == user.pk,
+        }
+        result["available_households"] = spd_households(spd).filter(
+            household__in=Group.get_queryset(None, user)).count()
+        result["muster_rolls"] = [{
+            "id": str(muster.pk), "year": muster.year, "month": muster.month, "status": muster.status,
+            "maximum_days": muster.maximum_days, "daily_wage": str(muster.daily_wage),
+            "days_captured": muster.days_captured, "present": muster.present,
+            "payroll_id": str(muster.payroll_id) if muster.payroll_id else None,
+        } for muster in spd.musters.annotate(
+            days_captured=Count("attendance__work_date", distinct=True),
+            present=Count("attendance", filter=Q(attendance__present=True)),
+        ).order_by("-year", "-month")]
+        names = {spd.pk: "Subproject"}
+        if participant_list:
+            names[participant_list.pk] = "Participant list"
+        for muster in spd.musters.all():
+            names[muster.pk] = f"Muster roll {muster.year}-{muster.month:02d}"
+        result["events"] = [_event_row(event, names) for event in PwpWorkflowEvent.objects.filter(
+            object_id__in=list(names)).select_related("created_by").order_by("-created_at")[:200]]
+        return result
+
+    def resolve_pwp_spd_candidates(self, info, spd_id, search=None, first=None, offset=None):
+        user = info.context.user
+        require(user, "gql_work_attendance_search_perms")
+        first, offset = _page(first, offset)
+        spd = scoped(PwpSpd.objects.select_related("programme"), user).get(pk=spd_id)
+        enrollments = spd_households(spd).filter(household__in=Group.get_queryset(None, user))
+        if search:
+            enrollments = enrollments.filter(
+                Q(household__code__icontains=search)
+                | Q(household__groupindividuals__individual__first_name__icontains=search, household__groupindividuals__is_deleted=False)
+                | Q(household__groupindividuals__individual__last_name__icontains=search, household__groupindividuals__is_deleted=False)
+            ).distinct()
+        total = enrollments.count()
+        page = list(enrollments.select_related("household__location__parent__parent__parent")
+                    .order_by("household__code", "pk")[offset:offset + first])
+        rows = _households_with_members([enrollment.household for enrollment in page])
+        member_ids = [member["id"] for row in rows for member in row["members"]]
+        busy = {str(pk): name for pk, name in busy_elsewhere(spd, member_ids).items()}
+        listed = {str(pk) for pk in PwpParticipant.objects.filter(participant_list__spd=spd).values_list(
+            "individual_id", flat=True)}
+        for row, enrollment in zip(rows, page):
+            row["enrollment_id"] = str(enrollment.pk)
+            for member in row["members"]:
+                dob = datetime.date.fromisoformat(member["dob"]) if member["dob"] else None
+                member["age"] = age_on(dob, spd.start_date)
+                member["able"] = (member["age"] is not None and WORKING_AGE[0] <= member["age"] <= WORKING_AGE[1]
+                                  and not member["disabled"])
+                member["busy"] = busy.get(member["id"])
+                member["listed"] = member["id"] in listed
+        return {"total_count": total, "households": rows}
+
+    def resolve_pwp_spd_locations(self, info, programme_id):
+        user = info.context.user
+        require(user, "gql_pwp_capture_perms")
+        programme = programme_for(user, programme_id)
+        paas = [paa.pk for paa in operating_locations(programme)]
+        if not paas:
+            return {"locations": [], "paas": []}
+        held = set(programme.households.filter(
+            household__is_deleted=False, beneficiary__status="ACTIVE").values_list("household__location_id", flat=True))
+        villages = scoped(Location.objects.filter(validity_to__isnull=True, pk__in=held), user, "pk").filter(
+            under(paas, "parent") | Q(pk__in=paas)).select_related("parent__parent__parent")
+        counts = dict(programme.households.filter(household__is_deleted=False, beneficiary__status="ACTIVE").values(
+            "household__location_id").annotate(n=Count("pk")).values_list("household__location_id", "n"))
+        locations = {}
+        for village in villages:
+            locations[village.pk] = {"id": village.pk, "type": village.type, "label": location_label(village),
+                                     "households": counts.get(village.pk, 0)}
+            ward = village.parent
+            if ward is not None and ward.type == "W":
+                entry = locations.setdefault(ward.pk, {"id": ward.pk, "type": "W", "label": location_label(ward),
+                                                       "households": 0})
+                entry["households"] += counts.get(village.pk, 0)
+        return {"locations": sorted(locations.values(), key=lambda loc: loc["label"]),
+                "paas": [location_label(paa) for paa in operating_locations(programme)]}
