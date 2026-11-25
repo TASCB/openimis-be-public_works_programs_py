@@ -669,6 +669,7 @@ def execute(user, action, data):
         "withdraw_programme_locations": "gql_pwp_location_submit_perms",
         "review_programme_locations": "gql_pwp_location_approve_perms",
         "capture_spd": "gql_pwp_capture_perms", "resubmit_spd": "gql_pwp_capture_perms",
+        "update_spd": "gql_pwp_capture_perms", "delete_spd": "gql_pwp_capture_perms",
         "create_muster": "gql_pwp_capture_perms", "save_attendance": "gql_pwp_capture_perms",
         "submit_muster": "gql_pwp_capture_perms", "generate_payroll": "gql_pwp_payroll_perms",
         "paa_spd": "gql_pwp_paa_approve_perms", "tmu_spd": "gql_pwp_tmu_approve_perms",
@@ -887,10 +888,29 @@ def execute(user, action, data):
     elif action.endswith("_spd"):
         obj = scoped(PwpSpd.objects.select_for_update(), user).get(pk=data["id"])
         previous = obj.status
-        if action == "resubmit_spd":
-            if previous != "RETURNED":
+        if action == "delete_spd":
+            if previous == "APPROVED":
+                raise ValidationError("An approved subproject cannot be deleted: its participants and attendance "
+                                      "depend on it.")
+            if PwpParticipantList.objects.filter(spd=obj).exists() or obj.musters.exists():
+                raise ValidationError("This subproject has participants or muster rolls and cannot be deleted.")
+            event(user, obj, action, previous, f"Deleted {obj.name}")
+            obj.delete()
+            return {"id": str(data["id"]), "deleted": True}
+        if action in ("resubmit_spd", "update_spd"):
+            if action == "resubmit_spd" and previous != "RETURNED":
                 raise ValidationError("Only returned SPDs can be resubmitted.")
-            # Capture fields may be corrected, but programme and location remain fixed.
+            if previous == "APPROVED":
+                raise ValidationError("An approved subproject cannot be edited: its participants and attendance "
+                                      "depend on it.")
+            # The programme stays; an edit may move the subproject within the programme's working PAAs.
+            if data.get("location_id") not in (None, "") and str(data["location_id"]) != str(obj.location_id):
+                location = scoped(Location.objects.filter(validity_to__isnull=True), user, "pk").get(pk=data["location_id"])
+                if not inside_operating_locations(obj.programme, location):
+                    raise ValidationError("The SPD location must be inside one of the programme's approved working PAAs.")
+                if not obj.programme.households.filter(under([location.pk], "household__location")).exists():
+                    raise ValidationError("Register programme households at the SPD location first.")
+                obj.location = location
             for field in ("name", "description", "details"):
                 if field in data:
                     setattr(obj, field, data[field])
@@ -907,7 +927,8 @@ def execute(user, action, data):
             if not obj.programme.start_date <= start <= end <= obj.programme.end_date:
                 raise ValidationError("SPD dates must fall within the programme.")
             obj.start_date, obj.end_date = start, end
-            obj.status = "PAA_REVIEW"
+            # whatever was approved before the edit no longer stands
+            obj.status, obj.paa_approved_by, obj.tmu_approved_by = "PAA_REVIEW", None, None
         else:
             approve(user, obj, action.startswith("paa"), data)
         obj.full_clean()

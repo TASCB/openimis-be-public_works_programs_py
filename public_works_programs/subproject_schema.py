@@ -155,6 +155,9 @@ class PwpSubprojectQuery(graphene.ObjectType):
         result["programme"].update(paas=[location_label(paa) for paa in operating_locations(spd.programme)],
                                    start_date=str(spd.programme.start_date), end_date=str(spd.programme.end_date))
         participant_list = PwpParticipantList.objects.filter(spd=spd).first()
+        can_change = result["permissions"]["capture"] and spd.status != "APPROVED"
+        result["editable"] = can_change
+        result["deletable"] = can_change and participant_list is None and not spd.musters.exists()
         households = []
         if participant_list:
             participants = list(participant_list.participants.select_related(

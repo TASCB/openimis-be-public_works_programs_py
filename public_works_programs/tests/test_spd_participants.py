@@ -248,6 +248,43 @@ class SpdParticipantTest(TestCase):
         self.assertEqual(PwpSpd.objects.get(pk=result["id"]).sector, other)
 
 
+    def capture_only(self, **overrides):
+        self.register()
+        data = {"programme_id": self.programme.pk, "client_reference": str(uuid4()), "location_id": self.location.pk,
+                "name": "Road repair", "sector": "Roads", "budget": "10000",
+                "start_date": self.programme.start_date, "end_date": self.programme.end_date, **overrides}
+        return PwpSpd.objects.get(pk=execute(self.paa, "capture_spd", data)["id"])
+
+    def test_an_unapproved_subproject_can_be_edited_and_goes_back_to_paa(self):
+        spd = self.capture_only()
+        execute(self.paa, "paa_spd", {"id": spd.pk, "decision": "APPROVED"})
+        self.programme.operating_locations.set([self.location.parent])
+        execute(self.paa, "update_spd", {"id": spd.pk, "name": "Road and drain", "budget": "20000",
+                                         "location_id": self.location.parent_id})
+        spd.refresh_from_db()
+        self.assertEqual((spd.name, spd.budget, spd.location_id, spd.status, spd.paa_approved_by_id),
+                         ("Road and drain", 20000, self.location.parent_id, "PAA_REVIEW", None))
+        detail = self.graphql('query($id: UUID!) { pwpSpd(spdId: $id) }', id=str(spd.pk))["pwpSpd"]
+        self.assertTrue(detail["editable"] and detail["deletable"])
+
+    def test_an_approved_subproject_can_be_neither_edited_nor_deleted(self):
+        spd = self.spd()
+        with self.assertRaisesMessage(ValidationError, "cannot be edited"):
+            execute(self.paa, "update_spd", {"id": spd.pk, "name": "Other"})
+        with self.assertRaisesMessage(ValidationError, "cannot be deleted"):
+            execute(self.paa, "delete_spd", {"id": spd.pk})
+        detail = self.graphql('query($id: UUID!) { pwpSpd(spdId: $id) }', id=str(spd.pk))["pwpSpd"]
+        self.assertFalse(detail["editable"] or detail["deletable"])
+
+    def test_an_unapproved_subproject_can_be_deleted_and_its_history_stays(self):
+        from public_works_programs.workflow_models import PwpWorkflowEvent
+        spd = self.capture_only()
+        execute(self.paa, "paa_spd", {"id": spd.pk, "decision": "RETURNED", "comment": "Wrong village"})
+        execute(self.paa, "delete_spd", {"id": spd.pk})
+        self.assertFalse(PwpSpd.objects.filter(pk=spd.pk).exists())
+        self.assertTrue(PwpWorkflowEvent.objects.filter(object_id=spd.pk, action="delete_spd").exists())
+
+
 class SubprojectMenuMigrationTest(TestCase):
     def test_menu_follows_the_flow_and_reverses(self):
         import importlib
