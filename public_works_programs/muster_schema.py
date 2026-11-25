@@ -2,14 +2,15 @@
 import datetime
 
 import graphene
-from django.db.models import Count
+from django.db.models import Count, Q
 from graphene.types.generic import GenericScalar
 from individual.models import Group
 
 from .apps import PublicWorksProgramsConfig as Config
 from .workflow import listed_members, require, scoped, today
-from .workflow_models import PwpDailyAttendance, PwpHousehold, PwpMuster, PwpMusterDay, PwpWorkflowEvent
-from .workflow_schema import _households_with_members, _place, _user_name
+from .workflow_models import (PwpDailyAttendance, PwpHousehold, PwpMuster, PwpMusterDay, PwpProgramme,
+                              PwpWageSettings, PwpWorkflowEvent, PwpWorkingDaySettings)
+from .workflow_schema import _households_with_members, _page, _place, _user_name
 
 
 def _suggested_date(muster, used):
@@ -45,7 +46,74 @@ def _payroll_options(user, muster):
     }
 
 
+STATUSES = ("DRAFT", "RETURNED", "PAA_REVIEW", "TMU_REVIEW", "APPROVED")
+
+
+def _setting(obj, fields):
+    if obj is None:
+        return None
+    result = {field: str(getattr(obj, field)) for field in fields}
+    result.update(updated_at=obj.updated_at.isoformat())
+    return result
+
+
 class PwpMusterQuery(graphene.ObjectType):
+    pwp_musters = GenericScalar(
+        programme_id=graphene.UUID(), status=graphene.String(), period=graphene.String(), search=graphene.String(),
+        first=graphene.Int(), offset=graphene.Int(),
+        description="Muster rolls of the user's area, newest month first, with progress, amount and payroll.")
+    pwp_programme_settings = GenericScalar(
+        description="Each active programme with its daily wage and working-day limits, or none when not set.")
+
+    def resolve_pwp_musters(self, info, programme_id=None, status=None, period=None, search=None, first=None,
+                            offset=None):
+        user = info.context.user
+        require(user, "gql_work_attendance_search_perms")
+        first, offset = _page(first, offset)
+        musters = scoped(PwpMuster.objects.filter(spd__programme__is_active=True), user, "spd__location")
+        if programme_id:
+            musters = musters.filter(spd__programme_id=programme_id)
+        if status == "PAYROLL":
+            musters = musters.filter(payroll__isnull=False)
+        elif status == "AWAITING_PAYROLL":
+            musters = musters.filter(status="APPROVED", payroll__isnull=True)
+        elif status in STATUSES:
+            musters = musters.filter(status=status)
+        if period:
+            year, month = (int(part) for part in str(period).split("-")[:2])
+            musters = musters.filter(year=year, month=month)
+        if search:
+            musters = musters.filter(Q(spd__name__icontains=search) | Q(spd__location__name__icontains=search))
+        total = musters.count()
+        page = musters.select_related("spd__programme", "spd__location__parent__parent__parent", "payroll").annotate(
+            days_completed=Count("days", filter=Q(days__status=PwpMusterDay.COMPLETED), distinct=True),
+            present=Count("attendance", filter=Q(attendance__present=True), distinct=True),
+        ).order_by("-year", "-month", "spd__name", "pk")[offset:offset + first]
+        programmes = scoped(PwpProgramme.objects.filter(is_active=True), user).order_by("name")
+        return {"total_count": total, "programmes": [{"id": str(p.pk), "code": p.code, "name": p.name} for p in programmes[:200]],
+                "musters": [{
+                    "id": str(muster.pk), "year": muster.year, "month": muster.month, "status": muster.status,
+                    "maximum_days": muster.maximum_days, "days_completed": muster.days_completed,
+                    "present": muster.present, "daily_wage": str(muster.daily_wage),
+                    "amount": str(muster.present * muster.daily_wage),
+                    "payroll": {"id": str(muster.payroll_id), "name": muster.payroll.name} if muster.payroll_id else None,
+                    "spd": {"id": str(muster.spd_id), "name": muster.spd.name, "place": _place(muster.spd.location)},
+                    "programme": {"id": str(muster.spd.programme_id), "code": muster.spd.programme.code,
+                                  "name": muster.spd.programme.name},
+                } for muster in page]}
+
+    def resolve_pwp_programme_settings(self, info):
+        user = info.context.user
+        require(user, "gql_pwp_settings_manage_perms")
+        programmes = scoped(PwpProgramme.objects.filter(is_active=True), user).order_by("name")
+        wages = {wage.programme_id: wage for wage in PwpWageSettings.objects.filter(programme__in=programmes)}
+        limits = {limit.programme_id: limit for limit in PwpWorkingDaySettings.objects.filter(programme__in=programmes)}
+        return {"programmes": [{
+            "id": str(programme.pk), "code": programme.code, "name": programme.name,
+            "wage": _setting(wages.get(programme.pk), ["daily_wage"]),
+            "working_days": _setting(limits.get(programme.pk), ["maximum_monthly_days", "maximum_total_days"]),
+        } for programme in programmes[:500]]}
+
     pwp_muster = GenericScalar(
         muster_id=graphene.UUID(required=True),
         description="A muster roll: its approved participants by household, its working days and their attendance, "

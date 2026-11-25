@@ -149,3 +149,22 @@ class MusterDayTest(TestCase):
         self.assertEqual(data["suggested_date"], str(self.date(2)))
         self.assertEqual(data["present_days"], 1)
         self.assertEqual(data["amount"], "3000.00")
+
+    def test_lists_of_muster_rolls_and_programme_settings(self):
+        self.prepare()
+        self.save(1, self.date(3), self.everyone())
+        schema = graphene.Schema(query=Query, mutation=Mutation)
+        context = SimpleNamespace(user=self.paa)
+        period = f"{self.day.year}-{self.day.month:02d}"
+        response = schema.execute('query($p: String) { pwpMusters(period: $p, status: "DRAFT") }',
+                                  variable_values={"p": period}, context_value=context)
+        self.assertIsNone(response.errors, response.errors)
+        rows = response.data["pwpMusters"]["musters"]
+        self.assertEqual([(row["days_completed"], row["present"], row["amount"]) for row in rows], [(1, 2, "6000.00")])
+        response = schema.execute('{ pwpMusters(status: "APPROVED") }', context_value=context)
+        self.assertEqual(response.data["pwpMusters"]["total_count"], 0)
+        response = schema.execute('{ pwpProgrammeSettings }', context_value=context)
+        self.assertIsNone(response.errors, response.errors)
+        programme = next(item for item in response.data["pwpProgrammeSettings"]["programmes"] if item["code"] == "PWP-TEST")
+        self.assertEqual(programme["wage"]["daily_wage"], "3000.00")
+        self.assertEqual(programme["working_days"]["maximum_monthly_days"], "20")
