@@ -4,9 +4,11 @@ from django.db.models import Count
 from graphene.types.generic import GenericScalar
 
 from .apps import PublicWorksProgramsConfig as Config
+from . import approvals
 from .workflow import require, scoped, today
-from .workflow_models import (PwpDailyAttendance, PwpLocationChange, PwpMuster, PwpParticipantList, PwpProgramme,
-                              PwpSectorChange, PwpSpd, PwpWageSettings, PwpWorkingDaySettings)
+from .workflow_models import (PwpDailyAttendance, PwpLocationChange, PwpMuster,
+                              PwpParticipantList, PwpProgramme, PwpSectorChange, PwpSpd, PwpWageSettings,
+                              PwpWorkingDaySettings)
 
 
 class PwpHubQuery(graphene.ObjectType):
@@ -29,7 +31,7 @@ class PwpHubQuery(graphene.ObjectType):
         by_muster = dict(musters.values("status").annotate(n=Count("pk")).values_list("status", "n"))
         approved = spds.filter(status="APPROVED")
         to_register = approved.exclude(participant_list__status__in=[
-            PwpParticipantList.PAA_REVIEW, PwpParticipantList.TMU_REVIEW, PwpParticipantList.APPROVED]).count()
+            PwpParticipantList.IN_REVIEW, PwpParticipantList.APPROVED]).count()
         awaiting_payroll = musters.filter(status="APPROVED", payroll__isnull=True).count()
 
         todo = []
@@ -38,14 +40,16 @@ class PwpHubQuery(graphene.ObjectType):
             if right and count:
                 todo.append({"key": key, "count": count, "label": label, "link": link})
 
-        for stage in ("paa", "tmu"):
-            status = f"{stage.upper()}_REVIEW"
-            add(f"{stage}_spds", by_spd.get(status, 0), f"Subprojects awaiting {stage.upper()} review",
-                {"page": "subprojects", "filter": status}, rights[stage])
-            add(f"{stage}_lists", by_list.get(status, 0), f"Participant lists awaiting {stage.upper()} review",
-                {"page": "subprojects", "filter": f"LIST_{status}"}, rights[stage])
-            add(f"{stage}_musters", by_muster.get(status, 0), f"Muster rolls awaiting {stage.upper()} review",
-                {"page": "musterRolls", "filter": status}, rights[stage])
+        # what waits for this user: records whose current approval step they may sign
+        mine = approvals.pending_counts(user)
+        add("review_spds", mine.get("spd", 0), "Subprojects awaiting your review",
+            {"page": "subprojects", "filter": "IN_REVIEW"})
+        add("review_lists", mine.get("list", 0), "Participant lists awaiting your review",
+            {"page": "subprojects", "filter": "LIST_REVIEW"})
+        add("review_musters", mine.get("muster", 0), "Muster rolls awaiting your review",
+            {"page": "musterRolls", "filter": "IN_REVIEW"})
+        add("review_changes", mine.get("change", 0), "Participant exits and replacements awaiting your review",
+            {"page": "subprojects", "filter": "CHANGE_REVIEW"})
         add("returned_spds", by_spd.get("RETURNED", 0), "Subprojects returned for correction",
             {"page": "subprojects", "filter": "RETURNED"}, rights["capture"])
         add("register", to_register, "Approved subprojects waiting for participants",
@@ -74,16 +78,16 @@ class PwpHubQuery(graphene.ObjectType):
         return {
             "rights": rights, "todo": todo,
             "subprojects": {
-                "total": sum(by_spd.values()), "paa_review": by_spd.get("PAA_REVIEW", 0),
-                "tmu_review": by_spd.get("TMU_REVIEW", 0), "returned": by_spd.get("RETURNED", 0),
+                "total": sum(by_spd.values()), "review": by_spd.get("IN_REVIEW", 0),
+                "returned": by_spd.get("RETURNED", 0),
                 "participants": to_register,
-                "list_review": by_list.get("PAA_REVIEW", 0) + by_list.get("TMU_REVIEW", 0),
+                "list_review": by_list.get("IN_REVIEW", 0),
                 "attendance": by_list.get("APPROVED", 0),
             },
             "muster_rolls": {
                 "total": sum(by_muster.values()), "recording": by_muster.get("DRAFT", 0),
                 "returned": by_muster.get("RETURNED", 0),
-                "review": by_muster.get("PAA_REVIEW", 0) + by_muster.get("TMU_REVIEW", 0),
+                "review": by_muster.get("IN_REVIEW", 0),
                 "awaiting_payroll": awaiting_payroll, "in_payroll": musters.filter(payroll__isnull=False).count(),
             },
             "this_month": {"year": day.year, "month": day.month, "participants": participants or 0,

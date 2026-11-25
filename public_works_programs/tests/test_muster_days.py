@@ -102,7 +102,7 @@ class MusterDayTest(TestCase):
             execute(self.paa, "submit_muster", {"id": self.muster.pk})
         self.save(2, self.date(2), self.everyone())
         execute(self.paa, "submit_muster", {"id": self.muster.pk})
-        self.assertEqual(PwpMuster.objects.get(pk=self.muster.pk).status, "PAA_REVIEW")
+        self.assertEqual(PwpMuster.objects.get(pk=self.muster.pk).status, "IN_REVIEW")
         with self.assertRaisesMessage(ValidationError, "locked"):
             self.save(2, self.date(2), self.everyone())
 

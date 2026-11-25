@@ -7,8 +7,10 @@ from graphene.types.generic import GenericScalar
 from individual.models import Group
 
 from .apps import PublicWorksProgramsConfig as Config
+from . import approvals
 from .workflow import listed_members, programme_for, region_of, require, scoped, today
-from .workflow_models import (PwpDailyAttendance, PwpHousehold, PwpMuster, PwpMusterDay, PwpPayrollBatch, PwpProgramme,
+from .workflow_models import (PwpDailyAttendance, PwpHousehold, PwpMuster, PwpMusterDay, PwpParticipant, PwpPayrollBatch,
+                              PwpProgramme,
                               PwpWageSettings, PwpWorkflowEvent, PwpWorkingDaySettings)
 from .workflow_schema import _households_with_members, _page, _place, _user_name
 
@@ -46,7 +48,7 @@ def _payroll_options(user, programme):
     }
 
 
-STATUSES = ("DRAFT", "RETURNED", "PAA_REVIEW", "TMU_REVIEW", "APPROVED")
+STATUSES = ("DRAFT", "RETURNED", "IN_REVIEW", "APPROVED")
 
 
 def _setting(obj, fields):
@@ -139,7 +141,7 @@ class PwpMusterQuery(graphene.ObjectType):
         if status == "PAYROLL":
             musters = musters.filter(payroll__isnull=False)
         elif status == "REVIEW":
-            musters = musters.filter(status__in=["PAA_REVIEW", "TMU_REVIEW"])
+            musters = musters.filter(status="IN_REVIEW")
         elif status == "AWAITING_PAYROLL":
             musters = musters.filter(status="APPROVED", payroll__isnull=True)
         elif status in STATUSES:
@@ -188,8 +190,8 @@ class PwpMusterQuery(graphene.ObjectType):
         user = info.context.user
         require(user, "gql_work_attendance_search_perms")
         muster = scoped(PwpMuster.objects.select_related(
-            "spd__programme", "spd__sector", "spd__location__parent__parent__parent", "paa_approved_by",
-            "tmu_approved_by"), user, "spd__location").get(pk=muster_id)
+            "spd__programme", "spd__sector", "spd__location__parent__parent__parent"), user,
+            "spd__location").get(pk=muster_id)
         spd = muster.spd
         permissions = {name: user.has_perms(getattr(Config, key)) for name, key in {
             "capture": "gql_pwp_capture_perms", "paa": "gql_pwp_paa_approve_perms",
@@ -208,11 +210,15 @@ class PwpMusterQuery(graphene.ObjectType):
         monthly = {str(worker): n for worker, n in worked.filter(
             work_date__year=muster.year, work_date__month=muster.month).values("worker_id").annotate(
             n=Count("pk")).values_list("worker_id", "n")}
+        spans = {str(individual): (joined, exited) for individual, joined, exited in PwpParticipant.objects.filter(
+            participant_list__spd=spd).values_list("individual_id", "joined_on", "exited_on")}
         households = []
         for row, enrollment in zip(_households_with_members([e.household for e in ordered]), ordered):
             members = [member for member in row["members"] if member["id"] in {str(pk) for pk in listed[enrollment.pk]}]
             for member in members:
-                member.update(days_total=total.get(member["id"], 0), days_month=monthly.get(member["id"], 0))
+                joined, exited = spans.get(member["id"], (None, None))
+                member.update(days_total=total.get(member["id"], 0), days_month=monthly.get(member["id"], 0),
+                              joined_on=str(joined) if joined else None, exited_on=str(exited) if exited else None)
             households.append({"enrollment_id": str(enrollment.pk), "code": row["code"], "head": row["head"],
                                "place": row["place"], "active": enrollment.beneficiary.status == "ACTIVE",
                                "members": members})
@@ -238,8 +244,7 @@ class PwpMusterQuery(graphene.ObjectType):
             "maximum_days": muster.maximum_days, "maximum_monthly_days": muster.maximum_monthly_days,
             "maximum_total_days": muster.maximum_total_days, "daily_wage": str(muster.daily_wage),
             "payroll_id": str(muster.payroll_id) if muster.payroll_id else None,
-            "paa_approved_by": _user_name(muster.paa_approved_by) if muster.paa_approved_by_id else None,
-            "tmu_approved_by": _user_name(muster.tmu_approved_by) if muster.tmu_approved_by_id else None,
+            "review": approvals.review(muster, user),
             "spd": {"id": str(spd.pk), "name": spd.name, "sector": spd.sector.name, "place": _place(spd.location),
                     "start_date": str(spd.start_date), "end_date": str(spd.end_date),
                     "programme": {"id": str(spd.programme_id), "code": spd.programme.code, "name": spd.programme.name}},

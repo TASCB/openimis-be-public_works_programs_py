@@ -77,7 +77,9 @@ class PwpSpd(PwpRecord):
     capture_source = models.CharField(max_length=10, choices=[("WEB", "Web"), ("MOBILE", "Mobile")])
     client_reference = models.UUIDField(unique=True, default=uuid.uuid4)
     details = models.JSONField(default=dict, blank=True)
-    status = models.CharField(max_length=24, default="PAA_REVIEW")
+    status = models.CharField(max_length=24, default="IN_REVIEW")
+    # the open (or last) request on the approval engine; the flow decides who signs (see approvals.py)
+    approval_request = models.UUIDField(null=True, blank=True)
     paa_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
     tmu_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
 
@@ -91,6 +93,7 @@ class PwpMuster(PwpRecord):
     maximum_total_days = models.PositiveSmallIntegerField()
     daily_wage = models.DecimalField(max_digits=18, decimal_places=2)
     status = models.CharField(max_length=24, default="DRAFT")
+    approval_request = models.UUIDField(null=True, blank=True)
     paa_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
     tmu_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
     # the payroll of its programme, region and month (several muster rolls share it)
@@ -106,11 +109,12 @@ class PwpParticipantList(PwpRecord):
     Drafted by a facilitator, then approved by PAA and TMU (like the SPD and its musters); only an approved list
     lets muster rolls be created, and only its members can be marked present.
     """
-    DRAFT, PAA_REVIEW, TMU_REVIEW, APPROVED, RETURNED = "DRAFT", "PAA_REVIEW", "TMU_REVIEW", "APPROVED", "RETURNED"
+    DRAFT, IN_REVIEW, APPROVED, RETURNED = "DRAFT", "IN_REVIEW", "APPROVED", "RETURNED"
     EDITABLE = (DRAFT, RETURNED)
 
     spd = models.OneToOneField(PwpSpd, on_delete=models.PROTECT, related_name="participant_list")
     status = models.CharField(max_length=24, default=DRAFT)
+    approval_request = models.UUIDField(null=True, blank=True)
     paa_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
     tmu_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
 
@@ -120,9 +124,42 @@ class PwpParticipant(PwpRecord):
     participant_list = models.ForeignKey(PwpParticipantList, on_delete=models.CASCADE, related_name="participants")
     enrollment = models.ForeignKey(PwpHousehold, on_delete=models.PROTECT, related_name="spd_participants")
     individual = models.ForeignKey("individual.Individual", on_delete=models.PROTECT, related_name="+")
+    # set by an approved participant change: a replacement works from `joined_on`, a leaving member until the day
+    # before `exited_on`
+    joined_on = models.DateField(null=True, blank=True)
+    exited_on = models.DateField(null=True, blank=True)
+    exit_reason = models.CharField(max_length=16, blank=True)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["participant_list", "individual"], name="pwp_unique_spd_participant")]
+
+    def active_on(self, day):
+        return (self.joined_on is None or day >= self.joined_on) and (self.exited_on is None or day < self.exited_on)
+
+
+class PwpParticipantChange(PwpRecord):
+    """A participant leaving an approved list (drop-out, death, migration...), optionally replaced: raised by a
+    facilitator, approved by PAA then TMU, and only then applied. The list itself stays locked."""
+    REASONS = ("DROPOUT", "DEATH", "MIGRATION", "INELIGIBLE", "OTHER")
+    IN_REVIEW, APPROVED, RETURNED, WITHDRAWN = "IN_REVIEW", "APPROVED", "RETURNED", "WITHDRAWN"
+
+    participant_list = models.ForeignKey(PwpParticipantList, on_delete=models.CASCADE, related_name="changes")
+    participant = models.ForeignKey(PwpParticipant, on_delete=models.CASCADE, related_name="changes")
+    reason = models.CharField(max_length=16)
+    effective_date = models.DateField()
+    replacement_enrollment = models.ForeignKey(PwpHousehold, null=True, blank=True, on_delete=models.PROTECT,
+                                               related_name="+")
+    replacement = models.ForeignKey("individual.Individual", null=True, blank=True, on_delete=models.PROTECT,
+                                    related_name="+")
+    note = models.TextField(blank=True)
+    status = models.CharField(max_length=16, default=IN_REVIEW)
+    approval_request = models.UUIDField(null=True, blank=True)
+    paa_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    tmu_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["participant"], condition=models.Q(status="IN_REVIEW"),
+                                               name="pwp_one_open_participant_change")]
 
 
 class PwpMusterDay(PwpRecord):

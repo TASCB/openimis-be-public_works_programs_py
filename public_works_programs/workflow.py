@@ -8,14 +8,16 @@ from uuid import UUID
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import BooleanField, Case, Count, Exists, OuterRef, Q, Value, When
+from django.db.models import BooleanField, Case, Count, Exists, Max, OuterRef, Q, Value, When
 from django.utils import timezone
 from individual.models import Group, GroupIndividual
 from location.models import Location, LocationManager
 from .apps import PublicWorksProgramsConfig as Config
+from . import approvals
 from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster,
                               PwpDailyAttendance, PwpWorkflowEvent, PwpLocationChange, PwpParticipantList,
-                              PwpParticipant, PwpSector, PwpSectorChange, PwpMusterDay, PwpPayrollBatch)
+                              PwpParticipant, PwpSector, PwpSectorChange, PwpMusterDay, PwpPayrollBatch,
+                              PwpParticipantChange)
 
 
 MAX_REGISTERED_HOUSEHOLDS = 75_000
@@ -387,7 +389,8 @@ def busy_elsewhere(spd, individual_ids):
     taken = PwpParticipant.objects.filter(
         individual_id__in=list(individual_ids), participant_list__spd__programme_id=spd.programme_id,
         participant_list__spd__start_date__lte=spd.end_date, participant_list__spd__end_date__gte=spd.start_date,
-    ).exclude(participant_list__spd=spd).values_list("individual_id", "participant_list__spd__name")
+    ).exclude(participant_list__spd=spd).filter(exited_on__isnull=True).values_list(
+        "individual_id", "participant_list__spd__name")
     return {individual_id: name for individual_id, name in taken}
 
 
@@ -543,12 +546,15 @@ def withdraw_sector_change(user, data):
     return {"id": str(change.pk), "status": change.status}
 
 
-def listed_members(spd):
-    """{enrollment id: set of individual ids} on the SPD's approved participant list."""
+def listed_members(spd, on_date=None):
+    """{enrollment id: set of individual ids} on the SPD's approved participant list; with `on_date`, only those
+    working that day (a replacement from the day they join, a leaving member until the day before they leave)."""
     listed = {}
-    for enrollment_id, individual_id in PwpParticipant.objects.filter(
-            participant_list__spd=spd, participant_list__status=PwpParticipantList.APPROVED,
-    ).values_list("enrollment_id", "individual_id"):
+    participants = PwpParticipant.objects.filter(participant_list__spd=spd,
+                                                 participant_list__status=PwpParticipantList.APPROVED)
+    if on_date is not None:
+        participants = participants.exclude(joined_on__gt=on_date).exclude(exited_on__lte=on_date)
+    for enrollment_id, individual_id in participants.values_list("enrollment_id", "individual_id"):
         listed.setdefault(enrollment_id, set()).add(individual_id)
     return listed
 
@@ -592,14 +598,15 @@ def save_day(user, muster, data):
     entries = data.get("entries") or []
     if not isinstance(entries, list) or len(entries) > 2000:
         raise ValidationError("Provide the households' attendance as a list.")
-    listed = listed_members(spd)
+    listed = listed_members(spd, work_date)
     rows, seen = [], set()
     for entry in entries:
         enrollment = PwpHousehold.objects.select_related("household").get(
             pk=entry["enrollment_id"], programme_id=spd.programme_id, household__is_deleted=False,
             beneficiary__is_deleted=False, beneficiary__status="ACTIVE")
         if enrollment.pk not in listed:
-            raise ValidationError(f"Household {enrollment.household.code} is not on this SPD's approved participant list.")
+            raise ValidationError(f"Household {enrollment.household.code} has no participant working on this SPD on "
+                                  f"{work_date:%d %b %Y}.")
         if enrollment.pk in seen or not isinstance(entry.get("present"), bool):
             raise ValidationError("Provide each household once and mark present or absent.")
         seen.add(enrollment.pk)
@@ -610,7 +617,8 @@ def save_day(user, muster, data):
         worker = worker_for(enrollment, entry.get("worker_id"), work_date) if present else None
         if present:
             if worker.pk not in listed[enrollment.pk]:
-                raise ValidationError(f"{worker.first_name} {worker.last_name} is not a registered participant of this SPD.")
+                raise ValidationError(f"{worker.first_name} {worker.last_name} is not a registered participant of this SPD "
+                                      f"on {work_date:%d %b %Y}.")
             name = f"{worker.first_name} {worker.last_name}"
             if PwpDailyAttendance.objects.filter(enrollment=enrollment, present=True, work_date=work_date).exclude(
                     muster=muster).exists():
@@ -672,12 +680,19 @@ def execute(user, action, data):
         "update_spd": "gql_pwp_capture_perms", "delete_spd": "gql_pwp_capture_perms",
         "create_muster": "gql_pwp_capture_perms", "save_attendance": "gql_pwp_capture_perms",
         "submit_muster": "gql_pwp_capture_perms", "generate_region_payroll": "gql_pwp_payroll_perms",
-        "paa_spd": "gql_pwp_paa_approve_perms", "tmu_spd": "gql_pwp_tmu_approve_perms",
-        "paa_muster": "gql_pwp_paa_approve_perms", "tmu_muster": "gql_pwp_tmu_approve_perms",
+        # reviews: who signs each step is the approval flow's business (approvals.py), checked by the engine
+        "review_spd": "gql_work_attendance_search_perms", "review_participants": "gql_work_attendance_search_perms",
+        "review_muster": "gql_work_attendance_search_perms",
+        "review_participant_change": "gql_work_attendance_search_perms",
+        "paa_spd": "gql_work_attendance_search_perms", "tmu_spd": "gql_work_attendance_search_perms",
+        "paa_muster": "gql_work_attendance_search_perms", "tmu_muster": "gql_work_attendance_search_perms",
         "save_participants": "gql_pwp_capture_perms", "submit_participants": "gql_pwp_capture_perms",
+        "raise_participant_change": "gql_pwp_capture_perms", "withdraw_participant_change": "gql_pwp_capture_perms",
+        "paa_participant_change": "gql_work_attendance_search_perms",
+        "tmu_participant_change": "gql_work_attendance_search_perms",
         "propose_sector": "gql_pwp_settings_manage_perms", "withdraw_sector_change": "gql_pwp_settings_manage_perms",
         "review_sector_change": "gql_pwp_sector_approve_perms",
-        "paa_participants": "gql_pwp_paa_approve_perms", "tmu_participants": "gql_pwp_tmu_approve_perms",
+        "paa_participants": "gql_work_attendance_search_perms", "tmu_participants": "gql_work_attendance_search_perms",
     }
     if action not in permissions:
         raise ValidationError("Unknown PWP action.")
@@ -885,9 +900,14 @@ def execute(user, action, data):
             name=data["name"], sector=sector, description=data.get("description", ""),
             start_date=start, end_date=end, budget=number(data["budget"], "Budget"),
             capture_source=source, client_reference=reference, details=details)
+        approvals.start_review(user, obj)
+        obj.save(update_fields=["status", "approval_request", "updated_at"])
     elif action.endswith("_spd"):
         obj = scoped(PwpSpd.objects.select_for_update(), user).get(pk=data["id"])
         previous = obj.status
+        if action in ("paa_spd", "tmu_spd", "review_spd"):
+            obj = approvals.decide(user, obj, data.get("decision"), data.get("comment"))
+            return {"id": str(obj.pk), "status": obj.status}
         if action == "delete_spd":
             if previous == "APPROVED":
                 raise ValidationError("An approved subproject cannot be deleted: its participants and attendance "
@@ -895,6 +915,7 @@ def execute(user, action, data):
             if PwpParticipantList.objects.filter(spd=obj).exists() or obj.musters.exists():
                 raise ValidationError("This subproject has participants or muster rolls and cannot be deleted.")
             event(user, obj, action, previous, f"Deleted {obj.name}")
+            approvals.cancel_open(user, obj)
             obj.delete()
             return {"id": str(data["id"]), "deleted": True}
         if action in ("resubmit_spd", "update_spd"):
@@ -927,10 +948,8 @@ def execute(user, action, data):
             if not obj.programme.start_date <= start <= end <= obj.programme.end_date:
                 raise ValidationError("SPD dates must fall within the programme.")
             obj.start_date, obj.end_date = start, end
-            # whatever was approved before the edit no longer stands
-            obj.status, obj.paa_approved_by, obj.tmu_approved_by = "PAA_REVIEW", None, None
-        else:
-            approve(user, obj, action.startswith("paa"), data)
+            # whatever was approved before the edit no longer stands: the review starts again
+            approvals.start_review(user, obj)
         obj.full_clean()
         obj.save()
         event(user, obj, action, previous, data.get("comment", ""))
@@ -957,20 +976,22 @@ def execute(user, action, data):
             event(user, participant_list, action, previous, f"{count} participants")
             return {"id": str(participant_list.pk), "status": participant_list.status, "participants": count}
         check_participants(spd, participant_list)
-        participant_list.status = PwpParticipantList.PAA_REVIEW
+        approvals.start_review(user, participant_list)
         participant_list.save()
         event(user, participant_list, action, previous, data.get("comment", ""))
         return {"id": str(participant_list.pk), "status": participant_list.status}
-    elif action in ("paa_participants", "tmu_participants"):
+    elif action in ("paa_participants", "tmu_participants", "review_participants"):
         participant_list = scoped(PwpParticipantList.objects.select_for_update(), user, "spd__location").get(
             spd_id=data["spd_id"])
-        previous = participant_list.status
-        approve(user, participant_list, action.startswith("paa"), data)
-        participant_list.save()
-        event(user, participant_list, action, previous, data.get("comment", ""))
+        participant_list = approvals.decide(user, participant_list, data.get("decision"), data.get("comment"))
         return {"id": str(participant_list.pk), "status": participant_list.status}
     elif action == "generate_region_payroll":
         return generate_region_payroll(user, data)
+    elif action == "raise_participant_change":
+        return raise_participant_change(user, data)
+    elif action in ("paa_participant_change", "tmu_participant_change", "review_participant_change",
+                    "withdraw_participant_change"):
+        return decide_participant_change(user, action, data)
     elif action == "create_muster":
         spd = scoped(PwpSpd.objects.select_for_update(), user).get(pk=data["spd_id"])
         if spd.status != "APPROVED":
@@ -1009,6 +1030,11 @@ def execute(user, action, data):
         # Serialize attendance across all worksites in a programme for day/cap checks.
         programme_for(user, obj.spd.programme_id, lock=True)
         previous = obj.status
+        if action in ("paa_muster", "tmu_muster", "review_muster"):
+            if obj.payroll_id:
+                raise ValidationError("Attendance is already included in payroll.")
+            obj = approvals.decide(user, obj, data.get("decision"), data.get("comment"))
+            return {"id": str(obj.pk), "status": obj.status, "payroll_id": None}
         if action == "save_attendance":
             day = save_day(user, obj, data)
             data = dict(data, comment=f"Day {day.day_number} · {day.work_date:%d %b %Y} · "
@@ -1020,11 +1046,7 @@ def execute(user, action, data):
             if completed < obj.maximum_days:
                 raise ValidationError(f"Complete all {obj.maximum_days} working days before submitting "
                                       f"({completed} completed so far).")
-            obj.status = "PAA_REVIEW"
-        elif action in ("paa_muster", "tmu_muster"):
-            if obj.payroll_id:
-                raise ValidationError("Attendance is already included in payroll.")
-            approve(user, obj, action.startswith("paa"), data)
+            approvals.start_review(user, obj)
         obj.full_clean()
         obj.save()
         event(user, obj, action, previous, data.get("comment", ""))
@@ -1032,24 +1054,6 @@ def execute(user, action, data):
     obj.full_clean()
     event(user, obj, action)
     return {"id": str(obj.pk), "status": getattr(obj, "status", None)}
-
-
-def approve(user, obj, paa, data):
-    expected = "PAA_REVIEW" if paa else "TMU_REVIEW"
-    if obj.status != expected:
-        raise ValidationError(f"This record must be in {expected} for this decision.")
-    if data.get("decision") not in ("APPROVED", "RETURNED"):
-        raise ValidationError("Choose APPROVED or RETURNED.")
-    if data["decision"] == "RETURNED":
-        if not str(data.get("comment", "")).strip():
-            raise ValidationError("Explain the correction required.")
-        obj.status = "RETURNED"
-        obj.paa_approved_by = obj.tmu_approved_by = None
-    else:
-        if not paa and obj.paa_approved_by_id == user.pk:
-            raise ValidationError("A different TMU officer must perform the second approval.")
-        setattr(obj, "paa_approved_by" if paa else "tmu_approved_by", user)
-        obj.status = "TMU_REVIEW" if paa else "APPROVED"
 
 
 def region_of(location):
@@ -1149,3 +1153,127 @@ def generate_region_payroll(user, data):
         event(user, muster, "generate_payroll", muster.status, comment)
     return {"id": str(batch.pk), "payroll_id": str(payroll.pk), "households": batch.households,
             "present_days": batch.present_days, "amount": str(batch.amount)}
+
+
+OPEN_CHANGE = (PwpParticipantChange.IN_REVIEW,)
+
+
+def _name(person):
+    return f"{person.first_name} {person.last_name}"
+
+
+def household_stand_ins(spd, participant_list, enrollment, day):
+    """Members of the household who could take a leaving member's place on `day`: not on the list, able to work,
+    not on another subproject then."""
+    members = [membership.individual for membership in GroupIndividual.objects.filter(
+        group_id=enrollment.household_id, is_deleted=False, individual__is_deleted=False).select_related("individual")
+        .exclude(individual_id__in=participant_list.participants.values("individual_id"))]
+    busy = busy_elsewhere(spd, [person.pk for person in members])
+    return [person for person in members if can_work(person, day) and person.pk not in busy]
+
+
+def _last_worked(spd, person):
+    return PwpDailyAttendance.objects.filter(muster__spd=spd, worker=person, present=True).aggregate(
+        last=Max("work_date"))["last"]
+
+
+def raise_participant_change(user, data):
+    """A participant leaves an approved list, optionally replaced. Nothing changes until PAA and TMU approve."""
+    spd = scoped(PwpSpd.objects.all(), user).get(pk=data["spd_id"])
+    participant_list = PwpParticipantList.objects.select_for_update().get(spd=spd)
+    if participant_list.status != PwpParticipantList.APPROVED:
+        raise ValidationError("Changes are raised on an approved participant list; correct the draft list instead.")
+    participant = participant_list.participants.select_related("individual", "enrollment__household").get(
+        individual_id=data["participant_id"])
+    name = _name(participant.individual)
+    if participant.exited_on:
+        raise ValidationError(f"{name} already left this subproject.")
+    if participant.changes.filter(status__in=OPEN_CHANGE).exists():
+        raise ValidationError(f"A change for {name} is already awaiting review.")
+    reason = str(data.get("reason") or "")
+    if reason not in PwpParticipantChange.REASONS:
+        raise ValidationError("Choose why the participant leaves.")
+    effective = date(data["effective_date"])
+    if not spd.start_date <= effective <= spd.end_date:
+        raise ValidationError("The change must take effect within the subproject's dates.")
+    if participant.joined_on and effective <= participant.joined_on:
+        raise ValidationError(f"{name} only joined on {participant.joined_on:%d %b %Y}.")
+    last = _last_worked(spd, participant.individual)
+    if last and effective <= last:
+        raise ValidationError(f"{name} was marked present on {last:%d %b %Y}; the change must take effect after that.")
+    replacement, replacement_enrollment = None, None
+    if data.get("replacement_id"):
+        membership = GroupIndividual.objects.filter(
+            individual_id=data["replacement_id"], is_deleted=False, individual__is_deleted=False,
+            group_id__in=spd_households(spd).values("household_id")).select_related("individual").first()
+        if membership is None:
+            raise ValidationError("The replacement must be a member of a programme household at this subproject's location.")
+        replacement = membership.individual
+        if participant_list.participants.filter(individual=replacement).exists():
+            raise ValidationError(f"{_name(replacement)} is already on this participant list.")
+        if not can_work(replacement, effective):
+            raise ValidationError(f"{_name(replacement)} must be aged 18-65 on the effective date with no recorded disability.")
+        busy = busy_elsewhere(spd, [replacement.pk])
+        if busy:
+            raise ValidationError(f"{_name(replacement)} already works on {busy[replacement.pk]} in the same period.")
+        replacement_enrollment = spd_households(spd).get(household_id=membership.group_id)
+        if replacement_enrollment.pk != participant.enrollment_id:
+            same = household_stand_ins(spd, participant_list, participant.enrollment, effective)
+            if same:
+                raise ValidationError(f"Replace {name} from the same household first: "
+                                      f"{', '.join(_name(person) for person in same)} can work.")
+    change = PwpParticipantChange.objects.create(
+        created_by=user, participant_list=participant_list, participant=participant, reason=reason,
+        effective_date=effective, replacement=replacement, replacement_enrollment=replacement_enrollment,
+        note=str(data.get("note") or "").strip())
+    approvals.start_review(user, change)
+    change.save(update_fields=["status", "approval_request", "updated_at"])
+    event(user, change, "raise_participant_change", comment=change.note or reason)
+    return {"id": str(change.pk), "status": change.status}
+
+
+def decide_participant_change(user, action, data):
+    change = PwpParticipantChange.objects.select_for_update(of=("self",)).select_related(
+        "participant__individual", "participant_list__spd", "replacement").get(pk=data["id"])
+    scoped(PwpSpd.objects.all(), user).get(pk=change.participant_list.spd_id)
+    previous = change.status
+    if action != "withdraw_participant_change":
+        change = approvals.decide(user, change, data.get("decision"), data.get("comment"),
+                                  before_final=lambda: check_change_applies(change))
+        return {"id": str(change.pk), "status": change.status}
+    if previous not in OPEN_CHANGE:
+        raise ValidationError("This change is no longer awaiting review.")
+    if change.created_by_id != user.pk:
+        raise ValidationError("Only the user who raised a change can withdraw it.")
+    approvals.cancel_open(user, change)
+    change.status = PwpParticipantChange.WITHDRAWN
+    change.save()
+    event(user, change, action, previous, data.get("comment", ""))
+    return {"id": str(change.pk), "status": change.status}
+
+
+def check_change_applies(change):
+    """Before the last approval: the change can still take effect."""
+    spd, participant = change.participant_list.spd, change.participant
+    last = _last_worked(spd, participant.individual)
+    if last and change.effective_date <= last:
+        raise ValidationError(f"{_name(participant.individual)} was marked present on {last:%d %b %Y}, on or after the "
+                              f"effective date. Return the change so it can be raised with a later date.")
+    if change.replacement_id:
+        if change.participant_list.participants.filter(individual_id=change.replacement_id).exists():
+            raise ValidationError(f"{_name(change.replacement)} is already on this participant list.")
+        busy = busy_elsewhere(spd, [change.replacement_id])
+        if busy:
+            raise ValidationError(f"{_name(change.replacement)} now works on {busy[change.replacement_id]}.")
+
+
+def apply_participant_change(change):
+    """Approved: the member stops on the effective date and the replacement, if any, starts on it."""
+    check_change_applies(change)
+    spd, participant = change.participant_list.spd, change.participant
+    participant.exited_on, participant.exit_reason = change.effective_date, change.reason
+    participant.save(update_fields=["exited_on", "exit_reason", "updated_at"])
+    if change.replacement_id:
+        PwpParticipant.objects.create(created_by=change.created_by, participant_list=change.participant_list,
+                                      enrollment=change.replacement_enrollment, individual=change.replacement,
+                                      joined_on=change.effective_date)

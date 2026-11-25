@@ -3,19 +3,22 @@ take participants from."""
 import datetime
 
 import graphene
-from django.db.models import Count, Q
+from django.db.models import Count, Exists, OuterRef, Q
+from individual.models import GroupIndividual
 from graphene.types.generic import GenericScalar
 from individual.models import Group
 from location.models import Location
 
 from .apps import PublicWorksProgramsConfig as Config
-from .workflow import (WORKING_AGE, age_on, busy_elsewhere, location_label, operating_locations, programme_for,
-                       require, scoped, spd_households, under)
-from .workflow_models import (PwpParticipant, PwpParticipantList, PwpProgramme, PwpSector, PwpSectorChange, PwpSpd,
+from . import approvals
+from .workflow import (OPEN_CHANGE, WORKING_AGE, age_on, busy_elsewhere, household_stand_ins, location_label,
+                       operating_locations, programme_for, require, scoped, spd_households, under, with_disability_flag,
+                       years_before)
+from .workflow_models import (PwpParticipant, PwpParticipantChange, PwpParticipantList, PwpProgramme, PwpSector, PwpSectorChange, PwpSpd,
                               PwpWorkflowEvent)
 from .workflow_schema import _households_with_members, _page, _place, _user_name
 
-STATUSES = ("PAA_REVIEW", "TMU_REVIEW", "APPROVED", "RETURNED")
+STATUSES = ("IN_REVIEW", "APPROVED", "RETURNED")
 
 
 def _permissions(user):
@@ -75,6 +78,22 @@ def _sector_change(change, user):
             "review_comment": change.review_comment}
 
 
+def _change_row(change, user):
+    person = change.participant.individual
+    return {
+        "id": str(change.pk), "status": change.status, "reason": change.reason,
+        "effective_date": str(change.effective_date), "note": change.note,
+        "participant": {"id": str(person.pk), "name": f"{person.first_name} {person.last_name}",
+                        "household": change.participant.enrollment.household.code},
+        "replacement": None if not change.replacement_id else {
+            "id": str(change.replacement_id), "name": f"{change.replacement.first_name} {change.replacement.last_name}",
+            "household": change.replacement_enrollment.household.code,
+            "same_household": change.replacement_enrollment_id == change.participant.enrollment_id},
+        "raised_by": _user_name(change.created_by), "raised_at": change.created_at.isoformat(),
+        "own": change.created_by_id == user.pk, "review": approvals.review(change, user),
+    }
+
+
 class PwpSubprojectQuery(graphene.ObjectType):
     pwp_spds = GenericScalar(programme_id=graphene.UUID(), search=graphene.String(), status=graphene.String(),
                              sector_id=graphene.UUID(), first=graphene.Int(), offset=graphene.Int(),
@@ -82,8 +101,28 @@ class PwpSubprojectQuery(graphene.ObjectType):
     pwp_spd = GenericScalar(spd_id=graphene.UUID(required=True))
     pwp_spd_candidates = GenericScalar(
         spd_id=graphene.UUID(required=True), search=graphene.String(), first=graphene.Int(), offset=graphene.Int(),
+        available=graphene.Boolean(), on_date=graphene.Date(),
         description="The programme's active households at or below the SPD's location, with their members: who can "
-                    "work on the SPD start date, who is already on this list and who works on another SPD then.")
+                    "work on the SPD start date, who is already on this list and who works on another SPD then. With "
+                    "`available`, only households with a member who could still be added (aged 18-65 on `on_date` or "
+                    "the start date, no recorded disability, not on this list, not on another SPD then).")
+    pwp_participant_stand_ins = GenericScalar(
+        spd_id=graphene.UUID(required=True), participant_id=graphene.UUID(required=True), effective_date=graphene.Date(),
+        description="Members of a leaving participant's household who could replace them: a replacement comes from the "
+                    "same household first, and from another programme household only when there is none.")
+
+    def resolve_pwp_participant_stand_ins(self, info, spd_id, participant_id, effective_date=None):
+        user = info.context.user
+        require(user, "gql_pwp_capture_perms")
+        spd = scoped(PwpSpd.objects.all(), user).get(pk=spd_id)
+        participant_list = PwpParticipantList.objects.get(spd=spd)
+        participant = participant_list.participants.select_related("enrollment").get(individual_id=participant_id)
+        day = effective_date or spd.start_date
+        people = household_stand_ins(spd, participant_list, participant.enrollment, day)
+        return {"household": participant.enrollment.household.code,
+                "members": [{"id": str(person.pk), "first_name": person.first_name, "last_name": person.last_name,
+                             "age": age_on(person.dob, day)} for person in people]}
+
     pwp_spd_locations = GenericScalar(
         programme_id=graphene.UUID(required=True),
         description="Wards and villages inside the programme's approved working PAAs that hold registered programme "
@@ -129,11 +168,11 @@ class PwpSubprojectQuery(graphene.ObjectType):
             spds = spds.filter(sector_id=sector_id)
         if status == "PARTICIPANTS":
             spds = spds.filter(status="APPROVED").exclude(participant_list__status__in=[
-                PwpParticipantList.PAA_REVIEW, PwpParticipantList.TMU_REVIEW, PwpParticipantList.APPROVED])
-        elif status in ("LIST_PAA_REVIEW", "LIST_TMU_REVIEW"):
-            spds = spds.filter(participant_list__status=status[len("LIST_"):])
+                PwpParticipantList.IN_REVIEW, PwpParticipantList.APPROVED])
         elif status == "LIST_REVIEW":
-            spds = spds.filter(participant_list__status__in=[PwpParticipantList.PAA_REVIEW, PwpParticipantList.TMU_REVIEW])
+            spds = spds.filter(participant_list__status=PwpParticipantList.IN_REVIEW)
+        elif status == "CHANGE_REVIEW":
+            spds = spds.filter(participant_list__changes__status="IN_REVIEW").distinct()
         elif status == "ATTENDANCE":
             spds = spds.filter(participant_list__status=PwpParticipantList.APPROVED)
         elif status in STATUSES:
@@ -153,8 +192,7 @@ class PwpSubprojectQuery(graphene.ObjectType):
         result = _spd_row(spd)
         result.update(description=spd.description, details=spd.details, capture_source=spd.capture_source,
                       submitted_by=_user_name(spd.created_by),
-                      paa_approved_by=_user_name(spd.paa_approved_by) if spd.paa_approved_by_id else None,
-                      tmu_approved_by=_user_name(spd.tmu_approved_by) if spd.tmu_approved_by_id else None,
+                      review=approvals.review(spd, user),
                       permissions=_permissions(user), own=spd.created_by_id == user.pk)
         result["programme"].update(paas=[location_label(paa) for paa in operating_locations(spd.programme)],
                                    start_date=str(spd.programme.start_date), end_date=str(spd.programme.end_date))
@@ -167,6 +205,8 @@ class PwpSubprojectQuery(graphene.ObjectType):
             participants = list(participant_list.participants.select_related(
                 "individual", "enrollment__household__location__parent__parent__parent").order_by(
                 "enrollment__household__code", "individual__last_name", "individual__first_name"))
+            pending_participants = set(PwpParticipantChange.objects.filter(
+                participant_list=participant_list, status__in=OPEN_CHANGE).values_list("participant_id", flat=True))
             by_household = {}
             for participant in participants:
                 household = participant.enrollment.household
@@ -176,13 +216,19 @@ class PwpSubprojectQuery(graphene.ObjectType):
                 person = participant.individual
                 entry["members"].append({"id": str(person.pk), "first_name": person.first_name,
                                          "last_name": person.last_name, "gender": (person.json_ext or {}).get("gender") or "",
-                                         "age": age_on(person.dob, spd.start_date)})
+                                         "age": age_on(person.dob, spd.start_date),
+                                         "joined_on": str(participant.joined_on) if participant.joined_on else None,
+                                         "exited_on": str(participant.exited_on) if participant.exited_on else None,
+                                         "exit_reason": participant.exit_reason or None,
+                                         "change_pending": participant.pk in pending_participants})
             households = list(by_household.values())
         result["participant_list"] = None if participant_list is None else {
             "id": str(participant_list.pk), "status": participant_list.status, "households": households,
-            "paa_approved_by": _user_name(participant_list.paa_approved_by) if participant_list.paa_approved_by_id else None,
-            "tmu_approved_by": _user_name(participant_list.tmu_approved_by) if participant_list.tmu_approved_by_id else None,
+            "review": approvals.review(participant_list, user),
             "own": participant_list.created_by_id == user.pk,
+            "changes": [_change_row(change, user) for change in participant_list.changes.select_related(
+                "participant__individual", "participant__enrollment__household", "replacement",
+                "replacement_enrollment__household", "created_by").order_by("-created_at")[:100]],
         }
         limits = getattr(spd.programme, "working_day_settings", None)
         result["working_day_limit"] = limits.maximum_monthly_days if limits else None
@@ -207,7 +253,8 @@ class PwpSubprojectQuery(graphene.ObjectType):
             object_id__in=list(names)).select_related("created_by").order_by("-created_at")[:200]]
         return result
 
-    def resolve_pwp_spd_candidates(self, info, spd_id, search=None, first=None, offset=None):
+    def resolve_pwp_spd_candidates(self, info, spd_id, search=None, first=None, offset=None, available=False,
+                                   on_date=None):
         user = info.context.user
         require(user, "gql_work_attendance_search_perms")
         first, offset = _page(first, offset)
@@ -219,6 +266,18 @@ class PwpSubprojectQuery(graphene.ObjectType):
                 | Q(household__groupindividuals__individual__first_name__icontains=search, household__groupindividuals__is_deleted=False)
                 | Q(household__groupindividuals__individual__last_name__icontains=search, household__groupindividuals__is_deleted=False)
             ).distinct()
+        day = on_date or spd.start_date
+        if available:
+            taken = PwpParticipant.objects.filter(
+                Q(participant_list__spd=spd) | Q(participant_list__spd__programme_id=spd.programme_id,
+                                                participant_list__spd__start_date__lte=spd.end_date,
+                                                participant_list__spd__end_date__gte=spd.start_date,
+                                                exited_on__isnull=True)).values("individual_id")
+            free = with_disability_flag(GroupIndividual.objects.filter(
+                group_id=OuterRef("household_id"), is_deleted=False, individual__is_deleted=False,
+                individual__dob__gt=years_before(day, WORKING_AGE[1] + 1), individual__dob__lte=years_before(day, WORKING_AGE[0]),
+            ).exclude(individual_id__in=taken), "individual__").filter(disabled=False)
+            enrollments = enrollments.filter(Exists(free))
         total = enrollments.count()
         page = list(enrollments.select_related("household__location__parent__parent__parent")
                     .order_by("household__code", "pk")[offset:offset + first])
@@ -231,7 +290,7 @@ class PwpSubprojectQuery(graphene.ObjectType):
             row["enrollment_id"] = str(enrollment.pk)
             for member in row["members"]:
                 dob = datetime.date.fromisoformat(member["dob"]) if member["dob"] else None
-                member["age"] = age_on(dob, spd.start_date)
+                member["age"] = age_on(dob, day)
                 member["able"] = (member["age"] is not None and WORKING_AGE[0] <= member["age"] <= WORKING_AGE[1]
                                   and not member["disabled"])
                 member["busy"] = busy.get(member["id"])

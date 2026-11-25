@@ -115,7 +115,7 @@ class SpdParticipantTest(TestCase):
         with self.assertRaisesMessage(ValidationError, "under review or approved"):
             self.select(spd, self.worker)
         execute(self.paa, "paa_participants", {"spd_id": spd.pk, "decision": "APPROVED"})
-        with self.assertRaisesMessage(ValidationError, "different TMU officer"):
+        with self.assertRaisesMessage(ValidationError, "a different person must sign"):
             execute(self.paa, "tmu_participants", {"spd_id": spd.pk, "decision": "APPROVED"})
         execute(self.tmu, "tmu_participants", {"spd_id": spd.pk, "decision": "APPROVED"})
         self.assertEqual(PwpParticipantList.objects.get(spd=spd).status, "APPROVED")
@@ -130,7 +130,7 @@ class SpdParticipantTest(TestCase):
         execute(self.paa, "paa_participants", {"spd_id": spd.pk, "decision": "RETURNED", "comment": "Add the son"})
         self.select(spd, self.worker, self.member("Son"))
         execute(self.paa, "submit_participants", {"spd_id": spd.pk})
-        self.assertEqual(PwpParticipantList.objects.get(spd=spd).status, "PAA_REVIEW")
+        self.assertEqual(PwpParticipantList.objects.get(spd=spd).status, "IN_REVIEW")
 
     def test_only_listed_members_can_be_marked_present(self):
         spd = self.spd()
@@ -159,7 +159,7 @@ class SpdParticipantTest(TestCase):
         self.approve_list(spd)
         detail = self.graphql('query($id: UUID!) { pwpSpd(spdId: $id) }', id=str(spd.pk))["pwpSpd"]
         self.assertEqual(detail["step"], 4)
-        self.assertIn("tmu_participants", [event["action"] for event in detail["events"]])
+        self.assertIn("review_list", [event["action"] for event in detail["events"]])
         filtered = self.graphql('{ pwpSpds(status: "ATTENDANCE") }')["pwpSpds"]
         self.assertEqual(filtered["total_count"], 1)
         locations = self.graphql('query($p: UUID!) { pwpSpdLocations(programmeId: $p) }', p=str(self.programme.pk))
@@ -263,7 +263,7 @@ class SpdParticipantTest(TestCase):
                                          "location_id": self.location.parent_id})
         spd.refresh_from_db()
         self.assertEqual((spd.name, spd.budget, spd.location_id, spd.status, spd.paa_approved_by_id),
-                         ("Road and drain", 20000, self.location.parent_id, "PAA_REVIEW", None))
+                         ("Road and drain", 20000, self.location.parent_id, "IN_REVIEW", None))
         detail = self.graphql('query($id: UUID!) { pwpSpd(spdId: $id) }', id=str(spd.pk))["pwpSpd"]
         self.assertTrue(detail["editable"] and detail["deletable"])
 

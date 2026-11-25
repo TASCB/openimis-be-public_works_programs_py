@@ -174,10 +174,9 @@ class PwpWorkflowTest(TestCase):
 
     def test_spd_requires_paa_then_a_different_tmu(self):
         result = self.capture()
-        with self.assertRaises(ValidationError):
-            execute(self.tmu, "tmu_spd", {"id": result["id"], "decision": "APPROVED"})
         execute(self.paa, "paa_spd", {"id": result["id"], "decision": "APPROVED"})
-        with self.assertRaises(ValidationError):
+        self.assertEqual(PwpSpd.objects.get().status, "IN_REVIEW")
+        with self.assertRaisesMessage(ValidationError, "a different person must sign the TMU review step"):
             execute(self.paa, "tmu_spd", {"id": result["id"], "decision": "APPROVED"})
         execute(self.tmu, "tmu_spd", {"id": result["id"], "decision": "APPROVED"})
         self.assertEqual(PwpSpd.objects.get().status, "APPROVED")
@@ -249,7 +248,7 @@ class PwpWorkflowTest(TestCase):
             execute(self.paa, "paa_spd", {"id": result["id"], "decision": "RETURNED"})
         execute(self.paa, "paa_spd", {"id": result["id"], "decision": "RETURNED", "comment": "Correct description"})
         execute(self.paa, "resubmit_spd", {"id": result["id"], "description": "Fixed"})
-        self.assertEqual(PwpSpd.objects.get().status, "PAA_REVIEW")
+        self.assertEqual(PwpSpd.objects.get().status, "IN_REVIEW")
 
     def test_api_requires_permissions(self):
         with patch.object(User, "has_perms", return_value=False):
