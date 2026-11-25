@@ -12,7 +12,7 @@ from location.models import Location
 from public_works_programs.schema import Mutation, Query
 from public_works_programs.tests import test_pwp_workflow as base
 from public_works_programs.workflow import execute
-from public_works_programs.workflow_models import PwpHousehold, PwpParticipant, PwpParticipantList, PwpSpd
+from public_works_programs.workflow_models import PwpHousehold, PwpParticipant, PwpParticipantList, PwpSector, PwpSpd
 
 
 @override_settings(ROW_SECURITY=False)
@@ -164,6 +164,45 @@ class SpdParticipantTest(TestCase):
         self.assertEqual(filtered["total_count"], 1)
         locations = self.graphql('query($p: UUID!) { pwpSpdLocations(programmeId: $p) }', p=str(self.programme.pk))
         self.assertEqual(locations["pwpSpdLocations"]["locations"][0]["households"], 1)
+
+
+    def test_sectors_are_managed_and_only_active_ones_can_be_chosen(self):
+        from unittest.mock import patch
+        from core.models import User
+        created = execute(self.paa, "create_sector", {"code": "water", "name": "Water supply"})
+        self.assertEqual(created["code"], "WATER")
+        with self.assertRaisesMessage(ValidationError, "already uses this code or name"):
+            execute(self.paa, "create_sector", {"code": "W2", "name": "water supply"})
+        spd = self.spd(sector_id=created["id"], sector=None)
+        self.assertEqual(spd.sector.name, "Water supply")
+        execute(self.paa, "update_sector", {"id": created["id"], "code": "WATER", "name": "Water", "is_active": False})
+        with self.assertRaisesMessage(ValidationError, "Choose an active sector"):
+            self.spd(sector_id=created["id"], sector=None, name="Another")
+        spd.refresh_from_db()
+        self.assertEqual(spd.sector.name, "Water")  # existing subprojects keep their sector
+        listed = self.graphql("{ pwpSectors }")["pwpSectors"]["sectors"]
+        self.assertNotIn("Water", [sector["name"] for sector in listed])
+        everything = self.graphql("{ pwpSectors(includeInactive: true) }")["pwpSectors"]["sectors"]
+        self.assertEqual({sector["name"]: sector["used"] for sector in everything}["Water"], 1)
+        with patch.object(User, "has_perms", side_effect=lambda perms: "215013" not in perms):
+            with self.assertRaises(Exception):
+                execute(self.paa, "create_sector", {"code": "X", "name": "X"})
+
+    def test_older_clients_may_name_the_sector(self):
+        spd = self.spd(sector="roads")
+        self.assertEqual(spd.sector, self.sector)
+        with self.assertRaisesMessage(ValidationError, "Choose an active sector"):
+            self.spd(sector="Unknown sector", name="Other")
+
+    def test_resubmit_can_change_the_sector(self):
+        other = PwpSector.objects.create(code="FOREST", name="Forestry", created_by=self.paa)
+        self.register()
+        result = execute(self.paa, "capture_spd", {"programme_id": self.programme.pk, "client_reference": str(uuid4()),
+            "location_id": self.location.pk, "name": "Trees", "sector_id": str(self.sector.pk), "budget": "1",
+            "start_date": self.programme.start_date, "end_date": self.programme.end_date})
+        execute(self.paa, "paa_spd", {"id": result["id"], "decision": "RETURNED", "comment": "Wrong sector"})
+        execute(self.paa, "resubmit_spd", {"id": result["id"], "sector_id": str(other.pk)})
+        self.assertEqual(PwpSpd.objects.get(pk=result["id"]).sector, other)
 
 
 class SubprojectMenuMigrationTest(TestCase):

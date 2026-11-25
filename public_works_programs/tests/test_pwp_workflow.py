@@ -13,7 +13,7 @@ from location.test_helpers import create_test_village
 from payroll.models import BenefitConsumption, Payroll
 from public_works_programs.workflow import execute, pmt_eligible
 from public_works_programs.workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd,
-    PwpMuster, PwpDailyAttendance, PwpParticipantList, PwpParticipant)
+    PwpMuster, PwpDailyAttendance, PwpParticipantList, PwpParticipant, PwpSector)
 from public_works_programs.schema import Query, Mutation
 
 
@@ -25,6 +25,7 @@ class PwpWorkflowTest(TestCase):
         cls.paa = User.objects.filter(username="admin").first() or create_test_interactive_user(username="admin", password="PwpTest#2026Secure")
         cls.tmu = User.objects.exclude(pk=cls.paa.pk).first() or create_test_interactive_user(username="PwpTestTmu", password="PwpTest#2026Secure")
         cls.location = create_test_village({"code": "PWP-TEST-V"})
+        cls.sector = PwpSector.objects.get_or_create(code="ROADS", defaults={"name": "Roads", "created_by": cls.paa})[0]
         cls.day = datetime.date.today() - datetime.timedelta(days=1)
         from social_protection.models import BenefitPlan
         from contribution_plan.models import PaymentPlan
@@ -491,7 +492,7 @@ class PwpWorkflowTest(TestCase):
         other = PwpProgramme.objects.create(created_by=self.paa, benefit_plan=plan, code="PWP2", name="Another programme",
             location=self.location, pmt_cutoff="11.01", start_date=self.programme.start_date, end_date=self.day)
         spd = PwpSpd.objects.create(created_by=self.paa, programme=other, name="Another worksite", location=self.location,
-            sector="Roads", start_date=other.start_date, end_date=self.day, budget="10000", capture_source="WEB", status="APPROVED")
+            sector=self.sector, start_date=other.start_date, end_date=self.day, budget="10000", capture_source="WEB", status="APPROVED")
         self.listed(spd)
         with self.assertRaises(ValidationError):
             execute(self.paa, "create_muster", {"spd_id": spd.pk, "year": self.day.year, "month": self.day.month})

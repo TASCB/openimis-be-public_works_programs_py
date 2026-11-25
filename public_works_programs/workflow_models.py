@@ -51,11 +51,25 @@ class PwpHousehold(PwpRecord):
         constraints = [models.UniqueConstraint(fields=["programme", "household"], name="pwp_unique_programme_household")]
 
 
+class PwpSector(PwpRecord):
+    """A sector subprojects belong to (roads, water, forestry...), kept by PWP settings administrators.
+
+    Retired sectors are deactivated, never deleted, so subprojects keep theirs; only active ones can be chosen.
+    """
+    code = models.CharField(max_length=32, unique=True)
+    name = models.CharField(max_length=100, unique=True)
+    description = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
+
+    def __str__(self):
+        return self.name
+
+
 class PwpSpd(PwpRecord):
     programme = models.ForeignKey(PwpProgramme, on_delete=models.PROTECT, related_name="spds")
     name = models.CharField(max_length=255)
     location = models.ForeignKey("location.Location", on_delete=models.PROTECT)
-    sector = models.CharField(max_length=100)
+    sector = models.ForeignKey(PwpSector, on_delete=models.PROTECT, related_name="spds")
     description = models.TextField(blank=True)
     start_date = models.DateField()
     end_date = models.DateField()

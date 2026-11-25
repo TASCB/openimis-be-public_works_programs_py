@@ -11,7 +11,7 @@ from location.models import Location
 from .apps import PublicWorksProgramsConfig as Config
 from .workflow import (WORKING_AGE, age_on, busy_elsewhere, location_label, operating_locations, programme_for,
                        require, scoped, spd_households, under)
-from .workflow_models import PwpMuster, PwpParticipant, PwpParticipantList, PwpProgramme, PwpSpd, PwpWorkflowEvent
+from .workflow_models import PwpParticipant, PwpParticipantList, PwpProgramme, PwpSector, PwpSpd, PwpWorkflowEvent
 from .workflow_schema import _households_with_members, _page, _place, _user_name
 
 STATUSES = ("PAA_REVIEW", "TMU_REVIEW", "APPROVED", "RETURNED")
@@ -39,7 +39,8 @@ def _spd_row(spd):
     participant_status = participant_list.status if participant_list else None
     musters = getattr(spd, "muster_count", None)
     return {
-        "id": str(spd.pk), "name": spd.name, "sector": spd.sector, "status": spd.status,
+        "id": str(spd.pk), "name": spd.name, "sector": spd.sector.name, "sector_id": str(spd.sector_id),
+        "status": spd.status,
         "programme": {"id": str(spd.programme_id), "code": spd.programme.code, "name": spd.programme.name},
         "location_id": spd.location_id, "location": location_label(spd.location), "place": _place(spd.location),
         "start_date": str(spd.start_date), "end_date": str(spd.end_date), "budget": str(spd.budget),
@@ -51,7 +52,7 @@ def _spd_row(spd):
 
 
 def _with_counts(spds):
-    return spds.select_related("programme", "location__parent__parent__parent", "participant_list").annotate(
+    return spds.select_related("programme", "sector", "location__parent__parent__parent", "participant_list").annotate(
         participant_count=Count("participant_list__participants", distinct=True),
         muster_count=Count("musters", distinct=True))
 
@@ -64,7 +65,7 @@ def _event_row(event, names):
 
 class PwpSubprojectQuery(graphene.ObjectType):
     pwp_spds = GenericScalar(programme_id=graphene.UUID(), search=graphene.String(), status=graphene.String(),
-                             first=graphene.Int(), offset=graphene.Int(),
+                             sector_id=graphene.UUID(), first=graphene.Int(), offset=graphene.Int(),
                              description="SPDs of the user's area, newest first, with their participant and muster counts.")
     pwp_spd = GenericScalar(spd_id=graphene.UUID(required=True))
     pwp_spd_candidates = GenericScalar(
@@ -76,7 +77,22 @@ class PwpSubprojectQuery(graphene.ObjectType):
         description="Wards and villages inside the programme's approved working PAAs that hold registered programme "
                     "households: where an SPD can be captured.")
 
-    def resolve_pwp_spds(self, info, programme_id=None, search=None, status=None, first=None, offset=None):
+    pwp_sectors = GenericScalar(include_inactive=graphene.Boolean(),
+                                description="The sectors subprojects are captured under, with how many use each.")
+
+    def resolve_pwp_sectors(self, info, include_inactive=False):
+        user = info.context.user
+        require(user, "gql_work_attendance_search_perms")
+        sectors = PwpSector.objects.annotate(used=Count("spds")).order_by("name")
+        if not include_inactive:
+            sectors = sectors.filter(is_active=True)
+        return {"sectors": [{"id": str(sector.pk), "code": sector.code, "name": sector.name,
+                             "description": sector.description, "is_active": sector.is_active, "used": sector.used,
+                             "updated_at": sector.updated_at.isoformat()} for sector in sectors],
+                "permissions": {"manage": user.has_perms(Config.gql_pwp_settings_manage_perms)}}
+
+    def resolve_pwp_spds(self, info, programme_id=None, search=None, status=None, sector_id=None, first=None,
+                         offset=None):
         user = info.context.user
         require(user, "gql_work_attendance_search_perms")
         first, offset = _page(first, offset)
@@ -84,8 +100,10 @@ class PwpSubprojectQuery(graphene.ObjectType):
         if programme_id:
             spds = spds.filter(programme_id=programme_id)
         if search:
-            spds = spds.filter(Q(name__icontains=search) | Q(sector__icontains=search)
+            spds = spds.filter(Q(name__icontains=search) | Q(sector__name__icontains=search)
                                | Q(location__name__icontains=search))
+        if sector_id:
+            spds = spds.filter(sector_id=sector_id)
         if status == "PARTICIPANTS":
             spds = spds.filter(status="APPROVED").exclude(participant_list__status__in=[
                 PwpParticipantList.PAA_REVIEW, PwpParticipantList.TMU_REVIEW, PwpParticipantList.APPROVED])

@@ -15,7 +15,7 @@ from location.models import Location, LocationManager
 from .apps import PublicWorksProgramsConfig as Config
 from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster,
                               PwpDailyAttendance, PwpWorkflowEvent, PwpLocationChange, PwpParticipantList,
-                              PwpParticipant)
+                              PwpParticipant, PwpSector)
 
 
 MAX_REGISTERED_HOUSEHOLDS = 75_000
@@ -448,6 +448,39 @@ def check_participants(spd, participant_list):
         raise ValidationError("Some participants now work on another SPD in the same period. Save the list again.")
 
 
+def sector_for(data):
+    """The active sector a subproject is captured under: `sector_id`, or for older clients `sector` as code or name."""
+    sectors = PwpSector.objects.filter(is_active=True)
+    if data.get("sector_id"):
+        sector = sectors.filter(pk=data["sector_id"]).first()
+    else:
+        text = str(data.get("sector") or "").strip()
+        sector = sectors.filter(Q(code__iexact=text) | Q(name__iexact=text)).first() if text else None
+    if sector is None:
+        raise ValidationError("Choose an active sector from the list kept under Public Works → Sectors.")
+    return sector
+
+
+def save_sector(user, action, data):
+    code = str(data.get("code") or "").strip().upper()
+    name = str(data.get("name") or "").strip()
+    if not code or not name:
+        raise ValidationError("A sector needs a code and a name.")
+    if len(code) > 32 or len(name) > 100:
+        raise ValidationError("Keep the code to 32 characters and the name to 100.")
+    sector = PwpSector(created_by=user) if action == "create_sector" else \
+        PwpSector.objects.select_for_update().get(pk=data["id"])
+    if PwpSector.objects.filter(Q(code__iexact=code) | Q(name__iexact=name)).exclude(pk=sector.pk).exists():
+        raise ValidationError("Another sector already uses this code or name.")
+    sector.code, sector.name = code, name
+    sector.description = str(data.get("description") or "").strip()
+    sector.is_active = bool(data.get("is_active", True))
+    sector.full_clean()
+    sector.save()
+    event(user, sector, action, comment=f"{code} · {name}{'' if sector.is_active else ' (inactive)'}")
+    return {"id": str(sector.pk), "code": sector.code, "name": sector.name, "is_active": sector.is_active}
+
+
 def worker_for(enrollment, worker_id, work_date):
     membership = GroupIndividual.objects.select_related("individual").filter(
         group_id=enrollment.household_id, individual_id=worker_id, is_deleted=False,
@@ -480,6 +513,7 @@ def execute(user, action, data):
         "paa_spd": "gql_pwp_paa_approve_perms", "tmu_spd": "gql_pwp_tmu_approve_perms",
         "paa_muster": "gql_pwp_paa_approve_perms", "tmu_muster": "gql_pwp_tmu_approve_perms",
         "save_participants": "gql_pwp_capture_perms", "submit_participants": "gql_pwp_capture_perms",
+        "create_sector": "gql_pwp_settings_manage_perms", "update_sector": "gql_pwp_settings_manage_perms",
         "paa_participants": "gql_pwp_paa_approve_perms", "tmu_participants": "gql_pwp_tmu_approve_perms",
     }
     if action not in permissions:
@@ -678,13 +712,14 @@ def execute(user, action, data):
         if not programme.households.filter(under([location.pk], "household__location")).exists():
             raise ValidationError("Register programme households at the SPD location before capturing SPDs.")
         source = data.get("capture_source", "WEB")
-        if source not in ("WEB", "MOBILE") or not str(data.get("name", "")).strip() or not str(data.get("sector", "")).strip():
-            raise ValidationError("Name, sector and valid capture source are required.")
+        if source not in ("WEB", "MOBILE") or not str(data.get("name", "")).strip():
+            raise ValidationError("Name and valid capture source are required.")
+        sector = sector_for(data)
         details = data.get("details", {})
         if not isinstance(details, dict):
             raise ValidationError("SPD details must be an object.")
         obj = PwpSpd.objects.create(created_by=user, programme=programme, location=location,
-            name=data["name"], sector=data["sector"], description=data.get("description", ""),
+            name=data["name"], sector=sector, description=data.get("description", ""),
             start_date=start, end_date=end, budget=number(data["budget"], "Budget"),
             capture_source=source, client_reference=reference, details=details)
     elif action.endswith("_spd"):
@@ -694,11 +729,15 @@ def execute(user, action, data):
             if previous != "RETURNED":
                 raise ValidationError("Only returned SPDs can be resubmitted.")
             # Capture fields may be corrected, but programme and location remain fixed.
-            for field in ("name", "sector", "description", "details"):
+            for field in ("name", "description", "details"):
                 if field in data:
                     setattr(obj, field, data[field])
-            if not obj.name.strip() or not obj.sector.strip() or not isinstance(obj.details, dict):
-                raise ValidationError("Name, sector and valid details are required.")
+            if (data.get("sector_id") and str(data["sector_id"]) != str(obj.sector_id)) or \
+                    (not data.get("sector_id") and data.get("sector") and str(data["sector"]).strip().lower()
+                     not in (obj.sector.code.lower(), obj.sector.name.lower())):
+                obj.sector = sector_for(data)
+            if not obj.name.strip() or not isinstance(obj.details, dict):
+                raise ValidationError("Name and valid details are required.")
             if "budget" in data:
                 obj.budget = number(data["budget"], "Budget")
             start = date(data.get("start_date", obj.start_date))
@@ -713,6 +752,8 @@ def execute(user, action, data):
         obj.save()
         event(user, obj, action, previous, data.get("comment", ""))
         return {"id": str(obj.pk), "status": obj.status}
+    elif action in ("create_sector", "update_sector"):
+        return save_sector(user, action, data)
     elif action in ("save_participants", "submit_participants"):
         spd = scoped(PwpSpd.objects.select_for_update(), user).get(pk=data["spd_id"])
         if spd.status != "APPROVED":
