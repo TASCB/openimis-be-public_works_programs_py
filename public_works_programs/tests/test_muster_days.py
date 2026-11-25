@@ -168,3 +168,37 @@ class MusterDayTest(TestCase):
         programme = next(item for item in response.data["pwpProgrammeSettings"]["programmes"] if item["code"] == "PWP-TEST")
         self.assertEqual(programme["wage"]["daily_wage"], "3000.00")
         self.assertEqual(programme["working_days"]["maximum_monthly_days"], "20")
+
+    def test_hub_counts_work_waiting_and_by_stage(self):
+        self.prepare()
+        self.save(1, self.date(3), self.everyone())
+        returned = execute(self.paa, "capture_spd", {"programme_id": self.programme.pk, "client_reference": str(uuid4()),
+            "location_id": self.location.pk, "name": "Second", "sector": "Roads", "budget": "1",
+            "start_date": self.programme.start_date, "end_date": self.programme.end_date})
+        execute(self.paa, "paa_spd", {"id": returned["id"], "decision": "RETURNED", "comment": "Fix"})
+        schema = graphene.Schema(query=Query, mutation=Mutation)
+        response = schema.execute("{ pwpHub }", context_value=SimpleNamespace(user=self.paa))
+        self.assertIsNone(response.errors, response.errors)
+        hub = response.data["pwpHub"]
+        todo = {item["key"]: item["count"] for item in hub["todo"]}
+        self.assertEqual(todo["returned_spds"], 1)
+        self.assertEqual(todo["recording"], 1)
+        self.assertEqual(hub["subprojects"]["attendance"], 1)
+        self.assertEqual(hub["muster_rolls"]["recording"], 1)
+        self.assertEqual(hub["this_month"]["participants"], 3)
+        listed = schema.execute('{ pwpSpds(status: "RETURNED") }', context_value=SimpleNamespace(user=self.paa))
+        self.assertEqual(listed.data["pwpSpds"]["total_count"], 1)
+        listed = schema.execute('{ pwpSpds(status: "LIST_REVIEW") }', context_value=SimpleNamespace(user=self.paa))
+        self.assertEqual(listed.data["pwpSpds"]["total_count"], 0)
+
+    def test_menu_migration_orders_the_hub_first_and_reverses(self):
+        import importlib
+        migration = importlib.import_module("public_works_programs.migrations.0019_hub_menu_order")
+        config = {"menus": [{"id": "PublicWorksMainMenu", "submenus": [dict(entry) for entry in migration.PREVIOUS]},
+                            {"id": "Other", "submenus": [{"id": "x", "position": 1}]}]}
+        forward = migration.set_menu(migration.ORDER)(config)
+        self.assertEqual([entry["name"] for entry in forward["menus"][0]["submenus"]],
+                         ["Hub", "Subprojects", "Attendance & payroll", "Wage & working days", "Sectors",
+                          "Programme locations"])
+        self.assertEqual(forward["menus"][1], config["menus"][1])
+        self.assertEqual(migration.set_menu(migration.PREVIOUS)(forward), config)

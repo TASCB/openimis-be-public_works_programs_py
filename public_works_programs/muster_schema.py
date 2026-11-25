@@ -75,6 +75,8 @@ class PwpMusterQuery(graphene.ObjectType):
             musters = musters.filter(spd__programme_id=programme_id)
         if status == "PAYROLL":
             musters = musters.filter(payroll__isnull=False)
+        elif status == "REVIEW":
+            musters = musters.filter(status__in=["PAA_REVIEW", "TMU_REVIEW"])
         elif status == "AWAITING_PAYROLL":
             musters = musters.filter(status="APPROVED", payroll__isnull=True)
         elif status in STATUSES:

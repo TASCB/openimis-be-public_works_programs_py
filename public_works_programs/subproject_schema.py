@@ -130,6 +130,10 @@ class PwpSubprojectQuery(graphene.ObjectType):
         if status == "PARTICIPANTS":
             spds = spds.filter(status="APPROVED").exclude(participant_list__status__in=[
                 PwpParticipantList.PAA_REVIEW, PwpParticipantList.TMU_REVIEW, PwpParticipantList.APPROVED])
+        elif status in ("LIST_PAA_REVIEW", "LIST_TMU_REVIEW"):
+            spds = spds.filter(participant_list__status=status[len("LIST_"):])
+        elif status == "LIST_REVIEW":
+            spds = spds.filter(participant_list__status__in=[PwpParticipantList.PAA_REVIEW, PwpParticipantList.TMU_REVIEW])
         elif status == "ATTENDANCE":
             spds = spds.filter(participant_list__status=PwpParticipantList.APPROVED)
         elif status in STATUSES:

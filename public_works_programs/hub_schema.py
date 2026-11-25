@@ -1,0 +1,92 @@
+"""The Public Works hub: what waits for the signed-in user, and where the work stands, in their area."""
+import graphene
+from django.db.models import Count
+from graphene.types.generic import GenericScalar
+
+from .apps import PublicWorksProgramsConfig as Config
+from .workflow import require, scoped, today
+from .workflow_models import (PwpDailyAttendance, PwpLocationChange, PwpMuster, PwpParticipantList, PwpProgramme,
+                              PwpSectorChange, PwpSpd, PwpWageSettings, PwpWorkingDaySettings)
+
+
+class PwpHubQuery(graphene.ObjectType):
+    pwp_hub = GenericScalar(description="Counts for the Public Works hub: the user's to-do list (reviews waiting for "
+                                        "their right, returned work, programmes missing settings, proposals to "
+                                        "check) and subprojects and muster rolls by stage.")
+
+    def resolve_pwp_hub(self, info):
+        user = info.context.user
+        require(user, "gql_work_attendance_search_perms")
+        rights = {name: user.has_perms(getattr(Config, key)) for name, key in {
+            "capture": "gql_pwp_capture_perms", "paa": "gql_pwp_paa_approve_perms", "tmu": "gql_pwp_tmu_approve_perms",
+            "payroll": "gql_pwp_payroll_perms", "settings": "gql_pwp_settings_manage_perms",
+            "sectors": "gql_pwp_sector_approve_perms", "locations": "gql_pwp_location_approve_perms"}.items()}
+        spds = scoped(PwpSpd.objects.filter(programme__is_active=True), user)
+        lists = PwpParticipantList.objects.filter(spd__in=spds)
+        musters = scoped(PwpMuster.objects.filter(spd__programme__is_active=True), user, "spd__location")
+        by_spd = dict(spds.values("status").annotate(n=Count("pk")).values_list("status", "n"))
+        by_list = dict(lists.values("status").annotate(n=Count("pk")).values_list("status", "n"))
+        by_muster = dict(musters.values("status").annotate(n=Count("pk")).values_list("status", "n"))
+        approved = spds.filter(status="APPROVED")
+        to_register = approved.exclude(participant_list__status__in=[
+            PwpParticipantList.PAA_REVIEW, PwpParticipantList.TMU_REVIEW, PwpParticipantList.APPROVED]).count()
+        awaiting_payroll = musters.filter(status="APPROVED", payroll__isnull=True).count()
+
+        todo = []
+
+        def add(key, count, label, link, right=True):
+            if right and count:
+                todo.append({"key": key, "count": count, "label": label, "link": link})
+
+        for stage in ("paa", "tmu"):
+            status = f"{stage.upper()}_REVIEW"
+            add(f"{stage}_spds", by_spd.get(status, 0), f"Subprojects awaiting {stage.upper()} review",
+                {"page": "subprojects", "filter": status}, rights[stage])
+            add(f"{stage}_lists", by_list.get(status, 0), f"Participant lists awaiting {stage.upper()} review",
+                {"page": "subprojects", "filter": f"LIST_{status}"}, rights[stage])
+            add(f"{stage}_musters", by_muster.get(status, 0), f"Muster rolls awaiting {stage.upper()} review",
+                {"page": "musterRolls", "filter": status}, rights[stage])
+        add("returned_spds", by_spd.get("RETURNED", 0), "Subprojects returned for correction",
+            {"page": "subprojects", "filter": "RETURNED"}, rights["capture"])
+        add("register", to_register, "Approved subprojects waiting for participants",
+            {"page": "subprojects", "filter": "PARTICIPANTS"}, rights["capture"])
+        add("returned_musters", by_muster.get("RETURNED", 0), "Muster rolls returned for correction",
+            {"page": "musterRolls", "filter": "RETURNED"}, rights["capture"])
+        add("recording", by_muster.get("DRAFT", 0), "Muster rolls still recording attendance",
+            {"page": "musterRolls", "filter": "DRAFT"}, rights["capture"])
+        add("payroll", awaiting_payroll, "Approved muster rolls without a payroll",
+            {"page": "musterRolls", "filter": "AWAITING_PAYROLL"}, rights["payroll"])
+        if rights["settings"]:
+            programmes = scoped(PwpProgramme.objects.filter(is_active=True), user)
+            missing = programmes.exclude(pk__in=PwpWageSettings.objects.values("programme_id")).count() + \
+                programmes.filter(pk__in=PwpWageSettings.objects.values("programme_id")).exclude(
+                    pk__in=PwpWorkingDaySettings.objects.values("programme_id")).count()
+            add("settings", missing, "Programmes missing a wage rate or working-day limits", {"page": "settings"})
+        add("sectors", PwpSectorChange.objects.filter(status=PwpSectorChange.PENDING).exclude(created_by=user).count(),
+            "Sector changes awaiting your review", {"page": "sectors", "filter": "pending"}, rights["sectors"])
+        add("locations", PwpLocationChange.objects.filter(status=PwpLocationChange.PENDING).exclude(created_by=user).count(),
+            "Programme location changes awaiting review", {"page": "programmeLocations"}, rights["locations"])
+
+        day = today()
+        month = PwpDailyAttendance.objects.filter(muster__in=musters, present=True, work_date__year=day.year,
+                                                  work_date__month=day.month)
+        participants = lists.filter(status=PwpParticipantList.APPROVED).aggregate(n=Count("participants"))["n"]
+        return {
+            "rights": rights, "todo": todo,
+            "subprojects": {
+                "total": sum(by_spd.values()), "paa_review": by_spd.get("PAA_REVIEW", 0),
+                "tmu_review": by_spd.get("TMU_REVIEW", 0), "returned": by_spd.get("RETURNED", 0),
+                "participants": to_register,
+                "list_review": by_list.get("PAA_REVIEW", 0) + by_list.get("TMU_REVIEW", 0),
+                "attendance": by_list.get("APPROVED", 0),
+            },
+            "muster_rolls": {
+                "total": sum(by_muster.values()), "recording": by_muster.get("DRAFT", 0),
+                "returned": by_muster.get("RETURNED", 0),
+                "review": by_muster.get("PAA_REVIEW", 0) + by_muster.get("TMU_REVIEW", 0),
+                "awaiting_payroll": awaiting_payroll, "in_payroll": musters.filter(payroll__isnull=False).count(),
+            },
+            "this_month": {"year": day.year, "month": day.month, "participants": participants or 0,
+                           "present_days": month.count(),
+                           "workers": month.values("worker_id").distinct().count()},
+        }

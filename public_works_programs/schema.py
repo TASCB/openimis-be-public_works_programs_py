@@ -34,10 +34,11 @@ from public_works_programs.models import PaySheet, PaySheetLine, ProjectActivity
 from .workflow_schema import PwpWorkflowQuery, PwpRegistrationQuery, PwpPlanRegistrationQuery, PwpLocationQuery, ExecutePwp
 from .subproject_schema import PwpSubprojectQuery
 from .muster_schema import PwpMusterQuery
+from .hub_schema import PwpHubQuery
 
 
 class Query(PwpWorkflowQuery, PwpRegistrationQuery, PwpPlanRegistrationQuery, PwpLocationQuery, PwpSubprojectQuery,
-            PwpMusterQuery, graphene.ObjectType):
+            PwpMusterQuery, PwpHubQuery, graphene.ObjectType):
     work_attendance = OrderedDjangoFilterConnectionField(
         WorkAttendanceGQLType,
         orderBy=graphene.List(of_type=graphene.String),
