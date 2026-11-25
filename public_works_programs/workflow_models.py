@@ -20,6 +20,9 @@ class PwpProgramme(PwpRecord):
     name = models.CharField(max_length=255)
     location = models.ForeignKey("location.Location", on_delete=models.PROTECT, null=True)
     registration_districts = models.ManyToManyField("location.Location", blank=True, related_name="+")
+    # Where the programme operates, as last approved through maker-checker (PwpLocationChange). Households are
+    # registered only within these locations (and, for each facilitator, within their own assigned location).
+    operating_locations = models.ManyToManyField("location.Location", blank=True, related_name="+")
     pmt_cutoff = models.DecimalField(max_digits=8, decimal_places=4, null=True)
     start_date = models.DateField()
     end_date = models.DateField()
@@ -99,3 +102,27 @@ class PwpWorkflowEvent(PwpRecord):
     from_status = models.CharField(max_length=24, blank=True)
     to_status = models.CharField(max_length=24, blank=True)
     comment = models.TextField(blank=True)
+
+
+class PwpLocationChange(PwpRecord):
+    """A proposed set of operating locations for a programme (maker), approved or returned by another user (checker).
+
+    Only an approved change takes effect; until then the programme keeps operating where it was last approved.
+    """
+    PENDING, APPROVED, RETURNED, WITHDRAWN = "PENDING", "APPROVED", "RETURNED", "WITHDRAWN"
+    STATUSES = [(PENDING, "Pending review"), (APPROVED, "Approved"), (RETURNED, "Returned"), (WITHDRAWN, "Withdrawn")]
+
+    programme = models.ForeignKey(PwpProgramme, on_delete=models.PROTECT, related_name="location_changes")
+    # the full proposed configuration, not only the difference
+    locations = models.ManyToManyField("location.Location", blank=True, related_name="+")
+    # the approved configuration when the change was submitted, so reviewers see what is added and removed
+    previous_location_ids = models.JSONField(default=list, blank=True)
+    note = models.TextField(blank=True)
+    status = models.CharField(max_length=16, choices=STATUSES, default=PENDING)
+    reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_comment = models.TextField(blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["programme"], condition=models.Q(status="PENDING"),
+                                               name="pwp_one_pending_location_change")]

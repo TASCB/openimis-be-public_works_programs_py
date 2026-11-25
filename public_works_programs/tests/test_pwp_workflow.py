@@ -42,6 +42,7 @@ class PwpWorkflowTest(TestCase):
         cls.programme = PwpProgramme.objects.create(created_by=cls.paa, benefit_plan=cls.benefit_plan, code="PWP-TEST", name="Roads",
             location=cls.location, start_date=cls.day.replace(day=1), end_date=cls.day,
             pmt_cutoff=Decimal("11.01"))
+        cls.programme.operating_locations.set([cls.location])
         PwpWageSettings.objects.create(programme=cls.programme, created_by=cls.paa, daily_wage=3000)
         PwpWorkingDaySettings.objects.create(programme=cls.programme, created_by=cls.paa,
             maximum_monthly_days=20, maximum_total_days=180)
@@ -134,10 +135,10 @@ class PwpWorkflowTest(TestCase):
         from location.models import Location
         other_district = Location.objects.create(code="PWP-OTHER-D", name="Other district",
             type="D", parent=district.parent, validity_from=self.day)
-        self.programme.registration_districts.set([other_district])
-        with self.assertRaisesMessage(ValidationError, "must be in the programme area"):
+        self.programme.operating_locations.set([other_district])
+        with self.assertRaisesMessage(ValidationError, "outside the area you can register in"):
             self.register()
-        self.programme.registration_districts.set([district])
+        self.programme.operating_locations.set([district])
         self.register()
 
     def test_registration_cap_rejects_new_households_and_allows_retries(self):
@@ -329,6 +330,7 @@ class PwpWorkflowTest(TestCase):
         PwpProgramme.objects.filter(pk=self.programme.pk).update(
             location=None, pmt_cutoff=None, is_active=False,
         )
+        self.programme.operating_locations.clear()
         district = self.location.parent.parent
         data = {"programme_id": self.programme.pk, "location_id": district.parent_id, "pmt_cutoff": "11.01"}
         with self.assertRaisesMessage(ValidationError, "at least one eligible PAA or district"):
@@ -340,6 +342,11 @@ class PwpWorkflowTest(TestCase):
         self.assertTrue(self.programme.is_active)
         self.assertEqual(self.programme.pmt_cutoff, Decimal("11.01"))
         self.assertEqual(list(self.programme.registration_districts.all()), [district])
+        # the chosen districts are proposed as the programme's locations, and count only once another user approves
+        with self.assertRaisesMessage(ValidationError, "no approved operating locations"):
+            self.register()
+        change = self.programme.location_changes.get(status="PENDING")
+        execute(self.tmu, "review_programme_locations", {"id": str(change.pk), "decision": "APPROVED"})
         self.register()
 
     def test_native_programme_criteria_changes_apply_to_future_registrations(self):
@@ -536,3 +543,408 @@ class PwpWorkflowTest(TestCase):
                          ['publicWorksPrograms.workspace', 'publicWorksPrograms.settings'])
         self.assertEqual(register(updated), updated)
         self.assertEqual(register({'menus': []}), {'menus': []})
+
+    # --- bulk registration from the registry
+
+    def candidates(self, **variables):
+        schema = graphene.Schema(query=Query, mutation=Mutation)
+        response = schema.execute(
+            'query($id: UUID!, $paas: [Int], $search: String, $first: Int, $offset: Int) {'
+            ' pwpRegistrationCandidates(programmeId: $id, paaIds: $paas, search: $search, first: $first, offset: $offset) }',
+            variable_values={"id": str(self.programme.pk), **variables}, context_value=SimpleNamespace(user=self.paa))
+        self.assertIsNone(response.errors, response.errors)
+        return response.data["pwpRegistrationCandidates"]
+
+    def add_member(self, dob, **json_ext):
+        person = Individual(first_name="PWP", last_name="Member", dob=dob, location=self.location, json_ext=json_ext)
+        person.save(user=self.paa)
+        GroupIndividual(group=self.group, individual=person, role="SON").save(user=self.paa)
+        # a new member makes the registry rework the household's json_ext
+        self.group.refresh_from_db()
+        self.group.json_ext["pmt_score_household"] = 12.5
+        self.group.save(user=self.paa)
+        return person
+
+    def test_member_with_a_recorded_disability_does_not_make_the_household_eligible(self):
+        Individual.objects.filter(pk=self.worker.pk).update(json_ext={"raw": {"disability_mobility": "2"}})
+        self.assertEqual(self.candidates()["total_count"], 0)
+        with self.assertRaisesMessage(ValidationError, "without a recorded disability"):
+            self.register()
+        # 0, blank and the survey's missing marker are not a disability
+        self.add_member(datetime.date(1995, 5, 5), raw={"disability_visual": "0", "disability_hearing": "",
+                                                        "disability_memory": "-999999999"})
+        found = self.candidates()
+        self.assertEqual(found["total_count"], 1)
+        members = {(m["last_name"], m["disabled"], m["able"]) for m in found["households"][0]["members"]}
+        self.assertEqual(members, {("Worker", True, False), ("Member", False, True)})
+        self.register()
+
+    def test_candidates_filter_by_pmt_cutoff_and_leave_out_registered_households(self):
+        found = self.candidates()
+        self.assertEqual([h["code"] for h in found["households"]], ["PWP-TEST-HH"])
+        self.assertEqual(found["households"][0]["head"], "PWP Worker")
+        self.group.json_ext = {"pmt_score_household": 11.01}
+        self.group.save(user=self.paa)
+        self.assertEqual(self.candidates()["total_count"], 0)
+        self.group.json_ext = {"pmt_score_household": 12.5}
+        self.group.save(user=self.paa)
+        self.register()
+        self.assertEqual(self.candidates()["total_count"], 0)
+        schema = graphene.Schema(query=Query, mutation=Mutation)
+        response = schema.execute('query($id: UUID!) { pwpRegisteredHouseholds(programmeId: $id) }',
+            variable_values={"id": str(self.programme.pk)}, context_value=SimpleNamespace(user=self.paa))
+        self.assertIsNone(response.errors, response.errors)
+        registered = response.data["pwpRegisteredHouseholds"]
+        self.assertEqual(registered["total_count"], 1)
+        self.assertEqual(registered["households"][0]["status"], "ACTIVE")
+
+    def test_candidates_filter_by_chosen_paas(self):
+        from location.models import Location
+        district = self.location.parent.parent
+        other = Location.objects.create(code="PWP-OTHER-D2", name="Other district", type="D",
+                                        parent=district.parent, validity_from=self.day)
+        self.programme.location = district.parent
+        self.programme.save(update_fields=["location"])
+        self.programme.operating_locations.set([district, other])
+        self.assertEqual(self.candidates(paas=[district.pk])["total_count"], 1)
+        self.assertEqual(self.candidates(paas=[other.pk])["total_count"], 0)
+        self.assertEqual(self.candidates(paas=[district.pk, other.pk])["total_count"], 1)
+        schema = graphene.Schema(query=Query, mutation=Mutation)
+        outside = Location.objects.create(code="PWP-OUT-D", name="Outside", type="D",
+                                          parent=district.parent, validity_from=self.day)
+        response = schema.execute('query($id: UUID!, $paas: [Int]) { pwpRegistrationCandidates(programmeId: $id, paaIds: $paas) }',
+            variable_values={"id": str(self.programme.pk), "paas": [outside.pk]}, context_value=SimpleNamespace(user=self.paa))
+        self.assertIn("registration area", str(response.errors))
+
+    def test_candidates_search_by_member_name_and_page(self):
+        self.assertEqual(self.candidates(search="worker")["total_count"], 1)
+        self.assertEqual(self.candidates(search="nobody-like-this")["total_count"], 0)
+        self.assertEqual(self.candidates(first=1, offset=1)["households"], [])
+
+    def test_programmes_can_be_found_by_benefit_plan(self):
+        schema = graphene.Schema(query=Query, mutation=Mutation)
+        query = 'query($plan: UUID) { pwpProgrammes(benefitPlanId: $plan) }'
+        found = schema.execute(query, variable_values={"plan": str(self.benefit_plan.pk)},
+                               context_value=SimpleNamespace(user=self.paa))
+        self.assertIsNone(found.errors, found.errors)
+        self.assertEqual([p["id"] for p in found.data["pwpProgrammes"]["programmes"]], [str(self.programme.pk)])
+        other = schema.execute(query, variable_values={"plan": str(uuid4())}, context_value=SimpleNamespace(user=self.paa))
+        self.assertEqual(other.data["pwpProgrammes"]["programmes"], [])
+
+    def test_programs_menu_item_migration_adds_once_and_reverses(self):
+        import importlib
+        module = importlib.import_module('public_works_programs.migrations.0009_public_works_programs_menu_item')
+        original = {'menus': [
+            {'id': 'ProgramsMainMenu', 'submenus': [{'id': 'socialProtection.benefitPlans', 'position': 1}]},
+            {'id': 'PublicWorksMainMenu', 'submenus': [{'id': 'publicWorksPrograms.projects', 'position': 1}]},
+        ]}
+        updated = module.add_programs_entry(original)
+        self.assertEqual(updated['menus'][0], original['menus'][0])
+        self.assertEqual(updated['menus'][1]['submenus'][0],
+                         {'id': 'socialProtection.benefitPlans', 'name': 'Programs', 'position': 0.5})
+        self.assertTrue(all(entry['position'] for entry in module.add_programs_entry(
+            {'menus': [{'id': 'PublicWorksMainMenu', 'submenus': [{'id': 'x', 'position': 0.5}]}]})['menus'][0]['submenus']))
+        self.assertEqual(module.add_programs_entry(updated), updated)
+        self.assertEqual(module.remove_programs_entry(updated), original)
+        self.assertEqual(module.add_programs_entry({'menus': []}), {'menus': []})
+
+    # --- registering straight from a household benefit plan
+
+    def plan_without_programme(self):
+        from social_protection.models import BenefitPlan
+        plan = BenefitPlan(code="PWPPLAN2", name="Plan without programme", type="GROUP",
+                           date_valid_from=datetime.datetime(2026, 12, 1), date_valid_to=datetime.datetime(2027, 6, 30))
+        plan.save(user=self.paa)
+        self.group.refresh_from_db()
+        self.group.json_ext.update({"pmt_score_household": 12.5, "pmt_cutoff_used": 11.01})
+        self.group.save(user=self.paa)
+        return plan
+
+    def plan_query(self, query, **variables):
+        schema = graphene.Schema(query=Query, mutation=Mutation)
+        response = schema.execute(query, variable_values=variables, context_value=SimpleNamespace(user=self.paa))
+        self.assertIsNone(response.errors, response.errors)
+        return response.data
+
+    def approve_locations(self, plan, locations):
+        """Locations proposed by one user (maker) and approved by another (checker)."""
+        change = execute(self.paa, "submit_programme_locations", {
+            "benefit_plan_id": str(plan.pk), "location_ids": [location.pk for location in locations]})
+        execute(self.tmu, "review_programme_locations", {"id": change["id"], "decision": "APPROVED"})
+        return PwpProgramme.objects.get(benefit_plan=plan)
+
+    def test_plan_candidates_use_each_households_own_pmt_cutoff(self):
+        plan = self.plan_without_programme()
+        district = self.location.parent.parent
+        self.approve_locations(plan, [district])
+        query = 'query($plan: UUID!) { pwpPlanCandidates(benefitPlanId: $plan) }'
+        found = self.plan_query(query, plan=str(plan.pk))["pwpPlanCandidates"]
+        self.assertEqual([h["code"] for h in found["households"]], ["PWP-TEST-HH"])
+        self.assertEqual(found["households"][0]["cutoff"], "11.01")
+        self.group.json_ext["pmt_cutoff_used"] = 12.5  # equal to the score: not above
+        self.group.save(user=self.paa)
+        self.assertEqual(self.plan_query(query, plan=str(plan.pk))["pwpPlanCandidates"]["total_count"], 0)
+        info = self.plan_query('query($plan: UUID!) { pwpPlanRegistration(benefitPlanId: $plan) }', plan=str(plan.pk))
+        area = info["pwpPlanRegistration"]["registration_area"]
+        self.assertIsNone(area["reason"])
+        self.assertEqual([location["id"] for location in area["overlap"]], [district.pk])
+
+    def test_plan_without_approved_locations_cannot_register(self):
+        plan = self.plan_without_programme()
+        info = self.plan_query('query($plan: UUID!) { pwpPlanRegistration(benefitPlanId: $plan) }', plan=str(plan.pk))
+        self.assertEqual(info["pwpPlanRegistration"]["registration_area"]["reason"], "NO_PROGRAMME_LOCATIONS")
+        with self.assertRaisesMessage(ValidationError, "no approved operating locations"):
+            execute(self.paa, "register_plan_households", {
+                "benefit_plan_id": str(plan.pk), "household_ids": [str(self.group.pk)]})
+
+    def test_plan_registration_registers_into_the_programme_its_locations_set_up(self):
+        plan = self.plan_without_programme()
+        district = self.location.parent.parent
+        programme = self.approve_locations(plan, [district])
+        self.assertIsNone(programme.pmt_cutoff)
+        self.assertEqual((programme.code, programme.name), ("PWPPLAN2", "Plan without programme"))
+        self.assertEqual((programme.start_date, programme.end_date), (datetime.date(2026, 12, 1), datetime.date(2027, 6, 30)))
+        self.assertEqual(programme.location_id, district.parent_id)  # the region of its locations
+        result = execute(self.paa, "register_plan_households", {
+            "benefit_plan_id": str(plan.pk), "household_ids": [str(self.group.pk)]})
+        self.assertEqual(result["programme_id"], str(programme.pk))
+        enrolment = PwpHousehold.objects.get(programme=programme)
+        self.assertEqual(enrolment.cutoff_used, Decimal("11.01"))
+        self.assertEqual(enrolment.beneficiary.status, "ACTIVE")
+        execute(self.paa, "register_plan_households", {
+            "benefit_plan_id": str(plan.pk), "household_ids": [str(self.group.pk)]})
+        self.assertEqual(PwpProgramme.objects.filter(benefit_plan=plan).count(), 1)
+        self.assertEqual(PwpHousehold.objects.filter(programme=programme).count(), 1)
+
+    def test_plan_registration_refuses_households_outside_the_approved_locations(self):
+        from location.models import Location
+        plan = self.plan_without_programme()
+        district = self.location.parent.parent
+        other = Location.objects.create(code="PWP-OTHER-D3", name="Other district", type="D",
+                                        parent=district.parent, validity_from=self.day)
+        programme = self.approve_locations(plan, [other])
+        with self.assertRaisesMessage(ValidationError, "outside the area you can register in"):
+            execute(self.paa, "register_plan_households", {
+                "benefit_plan_id": str(plan.pk), "household_ids": [str(self.group.pk)]})
+        self.assertFalse(PwpHousehold.objects.filter(programme=programme).exists())
+
+    # --- programme locations: maker-checker
+
+    def test_location_changes_take_effect_only_once_another_user_approves(self):
+        from location.models import Location
+        plan = self.plan_without_programme()
+        district = self.location.parent.parent
+        other = Location.objects.create(code="PWP-OTHER-D4", name="Other district", type="D",
+                                        parent=district.parent, validity_from=self.day)
+        programme = self.approve_locations(plan, [other])
+        # propose the household's district: while it waits, registration keeps to the approved locations
+        change = execute(self.paa, "submit_programme_locations", {
+            "benefit_plan_id": str(plan.pk), "location_ids": [district.pk, other.pk], "note": "Add Karatu"})
+        register = {"benefit_plan_id": str(plan.pk), "household_ids": [str(self.group.pk)]}
+        with self.assertRaisesMessage(ValidationError, "outside the area"):
+            execute(self.paa, "register_plan_households", register)
+        with self.assertRaisesMessage(ValidationError, "already awaiting review"):
+            execute(self.paa, "submit_programme_locations", {"benefit_plan_id": str(plan.pk), "location_ids": [district.pk]})
+        with self.assertRaisesMessage(ValidationError, "another user must review"):
+            execute(self.paa, "review_programme_locations", {"id": change["id"], "decision": "APPROVED"})
+        with self.assertRaisesMessage(ValidationError, "Explain what the maker must change"):
+            execute(self.tmu, "review_programme_locations", {"id": change["id"], "decision": "RETURNED"})
+        execute(self.tmu, "review_programme_locations", {"id": change["id"], "decision": "RETURNED", "comment": "Wrong district"})
+        self.assertEqual(list(programme.operating_locations.all()), [other])
+        with self.assertRaisesMessage(ValidationError, "already been decided"):
+            execute(self.tmu, "review_programme_locations", {"id": change["id"], "decision": "APPROVED"})
+        # the maker corrects and resubmits; approval by the checker takes effect
+        change = execute(self.paa, "submit_programme_locations", {"benefit_plan_id": str(plan.pk),
+                                                                   "location_ids": [district.pk, other.pk]})
+        execute(self.tmu, "review_programme_locations", {"id": change["id"], "decision": "APPROVED"})
+        self.assertEqual({location.pk for location in programme.operating_locations.all()}, {district.pk, other.pk})
+        execute(self.paa, "register_plan_households", register)
+        page = self.plan_query('query($plan: UUID!) { pwpProgrammeLocations(benefitPlanId: $plan) }',
+                               plan=str(plan.pk))["pwpProgrammeLocations"]
+        self.assertIsNone(page["pending"])
+        self.assertEqual([entry["status"] for entry in page["history"]], ["APPROVED", "RETURNED", "APPROVED"])
+        self.assertEqual([entry["id"] for entry in page["history"][0]["added"]], [district.pk])
+
+    def test_location_change_is_normalised_and_must_change_something(self):
+        plan = self.plan_without_programme()
+        district = self.location.parent.parent
+        programme = self.approve_locations(plan, [district])
+        with self.assertRaisesMessage(ValidationError, "already the programme's approved locations"):
+            # a ward inside a chosen district adds nothing
+            execute(self.paa, "submit_programme_locations", {"benefit_plan_id": str(plan.pk),
+                                                              "location_ids": [district.pk, self.location.parent_id]})
+        with self.assertRaisesMessage(ValidationError, "at least one location"):
+            execute(self.paa, "submit_programme_locations", {"benefit_plan_id": str(plan.pk), "location_ids": []})
+        self.assertFalse(programme.location_changes.filter(status="PENDING").exists())
+
+    def test_only_the_maker_can_withdraw_a_pending_change(self):
+        plan = self.plan_without_programme()
+        change = execute(self.paa, "submit_programme_locations", {"benefit_plan_id": str(plan.pk),
+                                                                   "location_ids": [self.location.pk]})
+        with self.assertRaises(PermissionDenied):
+            execute(self.tmu, "withdraw_programme_locations", {"id": change["id"]})
+        execute(self.paa, "withdraw_programme_locations", {"id": change["id"]})
+        programme = PwpProgramme.objects.get(benefit_plan=plan)
+        self.assertEqual(programme.location_changes.get().status, "WITHDRAWN")
+        self.assertFalse(programme.operating_locations.exists())
+
+    def test_location_rights_are_separate(self):
+        self.permissions.stop()
+        plan = self.plan_without_programme()
+        allowed = {"215007"}
+        with patch.object(User, "has_perms", side_effect=lambda perms, *args: set(perms) <= allowed):
+            change = execute(self.paa, "submit_programme_locations", {"benefit_plan_id": str(plan.pk),
+                                                                       "location_ids": [self.location.pk]})
+            allowed.clear()
+            allowed.add("215008")
+            with self.assertRaises(PermissionDenied):
+                execute(self.paa, "submit_programme_locations", {"benefit_plan_id": str(plan.pk),
+                                                                  "location_ids": [self.location.parent_id]})
+            execute(self.tmu, "review_programme_locations", {"id": change["id"], "decision": "APPROVED"})
+        self.permissions.start()
+
+    def test_location_menu_migration_adds_once_after_programs_and_reverses(self):
+        import importlib
+        module = importlib.import_module('public_works_programs.migrations.0010_programme_operating_locations')
+        original = {'menus': [{'id': 'PublicWorksMainMenu', 'submenus': [
+            {'id': 'socialProtection.benefitPlans', 'name': 'Programs', 'position': 0.5},
+            {'id': 'publicWorksPrograms.projects', 'position': 1}]}]}
+        updated = module.add_menu_entry(original)
+        self.assertEqual(updated['menus'][0]['submenus'][1],
+                         {'id': 'publicWorksPrograms.programmeLocations', 'name': 'Programme locations', 'position': 0.75})
+        self.assertEqual(module.add_menu_entry(updated), updated)
+        self.assertEqual(module.remove_menu_entry(updated), original)
+        self.assertEqual(module.add_menu_entry({'menus': []}), {'menus': []})
+
+    # --- the facilitator's assigned location
+
+    def facilitator(self, username, *locations):
+        from core.test_helpers import create_test_interactive_user
+        from location.models import UserDistrict
+        user = create_test_interactive_user(username=username, password="PwpTest#2026Secure", roles=[1])
+        for location in locations:
+            UserDistrict.objects.create(user=user.i_user, location=location, audit_user_id=-1)
+        return user
+
+    def facilitator_query(self, user, query, **variables):
+        schema = graphene.Schema(query=Query, mutation=Mutation)
+        with override_settings(ROW_SECURITY=True), patch.object(type(user), "is_imis_admin", False), \
+                patch.object(type(user), "is_superuser", False):
+            return schema.execute(query, variable_values=variables, context_value=SimpleNamespace(user=user))
+
+    def facilitator_execute(self, user, action, data):
+        with override_settings(ROW_SECURITY=True), patch.object(type(user), "is_imis_admin", False), \
+                patch.object(type(user), "is_superuser", False):
+            return execute(user, action, data)
+
+    def two_wards(self):
+        """The fixture household's ward, and a household in another ward of the same district."""
+        from location.models import Location
+        ward = self.location.parent
+        other_ward = Location.objects.create(code="PWP-W2", name="Second ward", type="W", parent=ward.parent,
+                                             validity_from=self.day)
+        other_village = Location.objects.create(code="PWP-V2", name="Second village", type="V", parent=other_ward,
+                                                validity_from=self.day)
+        neighbour = Group(code="PWP-NEIGHBOUR", location=other_village, json_ext={})
+        neighbour.save(user=self.paa)
+        person = Individual(first_name="Next", last_name="Door", dob=datetime.date(1990, 1, 1), location=other_village, json_ext={})
+        person.save(user=self.paa)
+        GroupIndividual(group=neighbour, individual=person, role="HEAD").save(user=self.paa)
+        neighbour.refresh_from_db()
+        neighbour.json_ext.update({"pmt_score_household": 14, "pmt_cutoff_used": 11.01})
+        neighbour.save(user=self.paa)
+        return ward, other_ward, neighbour
+
+    def test_facilitator_sees_and_registers_only_households_in_their_ward(self):
+        plan = self.plan_without_programme()
+        ward, other_ward, neighbour = self.two_wards()
+        self.approve_locations(plan, [ward.parent])  # the whole district
+        user = self.facilitator("PwpWardFacilitator", ward)
+        query = 'query($plan: UUID!) { pwpPlanRegistration(benefitPlanId: $plan) pwpPlanCandidates(benefitPlanId: $plan) }'
+        response = self.facilitator_query(user, query, plan=str(plan.pk))
+        self.assertIsNone(response.errors, response.errors)
+        area = response.data["pwpPlanRegistration"]["registration_area"]
+        self.assertEqual([location["id"] for location in area["assigned"]], [ward.pk])
+        self.assertEqual([location["id"] for location in area["overlap"]], [ward.pk])
+        self.assertEqual([h["code"] for h in response.data["pwpPlanCandidates"]["households"]], ["PWP-TEST-HH"])
+        with self.assertRaisesMessage(ValidationError, "Household PWP-NEIGHBOUR is outside the area"):
+            self.facilitator_execute(user, "register_plan_households", {
+                "benefit_plan_id": str(plan.pk), "household_ids": [str(neighbour.pk), str(self.group.pk)]})
+        self.facilitator_execute(user, "register_plan_households", {
+            "benefit_plan_id": str(plan.pk), "household_ids": [str(self.group.pk)]})
+        self.assertEqual(PwpHousehold.objects.filter(programme__benefit_plan=plan).count(), 1)
+
+    def test_facilitator_in_a_ward_gets_only_the_approved_villages_there(self):
+        from location.models import Location
+        plan = self.plan_without_programme()
+        ward, other_ward, neighbour = self.two_wards()
+        other_village = Location.objects.create(code="PWP-V3", name="Third village", type="V", parent=ward,
+                                                validity_from=self.day)
+        self.approve_locations(plan, [other_village, neighbour.location])
+        user = self.facilitator("PwpVillageFacilitator", ward)
+        response = self.facilitator_query(user, 'query($plan: UUID!) { pwpPlanRegistration(benefitPlanId: $plan) pwpPlanCandidates(benefitPlanId: $plan) }',
+                                          plan=str(plan.pk))
+        self.assertIsNone(response.errors, response.errors)
+        self.assertEqual([location["id"] for location in response.data["pwpPlanRegistration"]["registration_area"]["overlap"]],
+                         [other_village.pk])
+        # the fixture household's village is in the facilitator's ward but not approved
+        self.assertEqual(response.data["pwpPlanCandidates"]["total_count"], 0)
+
+    def test_facilitator_without_a_usable_location_is_told_why(self):
+        plan = self.plan_without_programme()
+        ward, other_ward, neighbour = self.two_wards()
+        self.approve_locations(plan, [ward])
+        query = 'query($plan: UUID!) { pwpPlanRegistration(benefitPlanId: $plan) }'
+        register = {"benefit_plan_id": str(plan.pk), "household_ids": [str(self.group.pk)]}
+        for user, reason, message in (
+            (self.facilitator("PwpNoLocation"), "NO_ASSIGNMENT", "no assigned location"),
+            (self.facilitator("PwpElsewhere", other_ward), "NO_OVERLAP", "outside the locations this programme operates in"),
+        ):
+            with self.subTest(reason=reason):
+                response = self.facilitator_query(user, query, plan=str(plan.pk))
+                self.assertIsNone(response.errors, response.errors)
+                area = response.data["pwpPlanRegistration"]["registration_area"]
+                self.assertEqual(area["reason"], reason)
+                self.assertIn(message, area["message"])
+                candidates = self.facilitator_query(user, 'query($plan: UUID!) { pwpPlanCandidates(benefitPlanId: $plan) }',
+                                                    plan=str(plan.pk))
+                self.assertIn(message, str(candidates.errors))
+                with self.assertRaisesMessage(ValidationError, message):
+                    self.facilitator_execute(user, "register_plan_households", register)
+        self.assertFalse(PwpHousehold.objects.filter(programme__benefit_plan=plan).exists())
+
+    def test_maker_can_only_choose_locations_within_their_own(self):
+        plan = self.plan_without_programme()
+        ward, other_ward, neighbour = self.two_wards()
+        maker = self.facilitator("PwpWardMaker", ward)
+        with self.assertRaisesMessage(ValidationError, "within your own assigned location"):
+            self.facilitator_execute(maker, "submit_programme_locations", {
+                "benefit_plan_id": str(plan.pk), "location_ids": [other_ward.pk]})
+        self.facilitator_execute(maker, "submit_programme_locations", {
+            "benefit_plan_id": str(plan.pk), "location_ids": [self.location.pk]})
+        children = self.facilitator_query(maker, '{ pwpLocationChildren }')
+        self.assertIsNone(children.errors, children.errors)
+        self.assertEqual([location["id"] for location in children.data["pwpLocationChildren"]["locations"]], [ward.pk])
+
+    def test_any_plan_can_have_locations_but_only_household_plans_register(self):
+        from social_protection.models import BenefitPlan
+        plan = BenefitPlan(code="PWPINDIV", name="Individual plan", type="INDIVIDUAL")
+        plan.save(user=self.paa)
+        programme = self.approve_locations(plan, [self.location])
+        self.assertEqual(list(programme.operating_locations.all()), [self.location])
+        with self.assertRaisesMessage(ValidationError, "Only household benefit plans register households"):
+            execute(self.paa, "register_plan_households", {"benefit_plan_id": str(plan.pk), "household_ids": [str(self.group.pk)]})
+        listed = self.plan_query('{ pwpLocationProgrammes }')["pwpLocationProgrammes"]["programmes"]
+        self.assertIn(("PWPINDIV", "INDIVIDUAL"), [(row["code"], row["type"]) for row in listed])
+
+    def test_menu_migration_removes_create_project_and_record_attendance(self):
+        import importlib
+        module = importlib.import_module('public_works_programs.migrations.0011_remove_create_and_record_menu_items')
+        original = {'menus': [{'id': 'PublicWorksMainMenu', 'submenus': [
+            {'id': 'publicWorksPrograms.projects', 'position': 1},
+            {'id': 'publicWorksPrograms.createProject', 'position': 2},
+            {'id': 'publicWorksPrograms.recordAttendance', 'position': 9}]}]}
+        updated = module.remove_entries(original)
+        self.assertEqual([e['id'] for e in updated['menus'][0]['submenus']], ['publicWorksPrograms.projects'])
+        self.assertEqual(module.remove_entries(updated), updated)
+        self.assertEqual(module.restore_entries(updated), original)

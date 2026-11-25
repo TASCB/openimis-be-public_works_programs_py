@@ -42,6 +42,9 @@ DEFAULT_CONFIG = {
     "gql_pwp_tmu_approve_perms": ["215011"],
     "gql_pwp_payroll_perms": ["215012"],
     "gql_pwp_settings_manage_perms": ["215013"],
+    # Programme operating locations, maker-checker: one user proposes, another approves or returns
+    "gql_pwp_location_submit_perms": ["215007"],
+    "gql_pwp_location_approve_perms": ["215008"],
     # Attendance can only be recorded against projects in one of these statuses
     "work_attendance_allowed_project_statuses": ["IN_PROGRESS"],
 }
@@ -78,6 +81,8 @@ class PublicWorksProgramsConfig(AppConfig):
     gql_pwp_tmu_approve_perms = None
     gql_pwp_payroll_perms = None
     gql_pwp_settings_manage_perms = None
+    gql_pwp_location_submit_perms = None
+    gql_pwp_location_approve_perms = None
 
     def ready(self):
         from core.models import ModuleConfiguration

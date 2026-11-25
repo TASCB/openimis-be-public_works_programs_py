@@ -8,12 +8,13 @@ from uuid import UUID
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import Count, Exists, OuterRef
+from django.db.models import BooleanField, Case, Count, Exists, OuterRef, Q, Value, When
 from django.utils import timezone
 from individual.models import Group, GroupIndividual
 from location.models import Location, LocationManager
 from .apps import PublicWorksProgramsConfig as Config
-from .workflow_models import PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster, PwpDailyAttendance, PwpWorkflowEvent
+from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster,
+                              PwpDailyAttendance, PwpWorkflowEvent, PwpLocationChange)
 
 
 MAX_REGISTERED_HOUSEHOLDS = 75_000
@@ -71,17 +72,55 @@ def years_before(day, years):
         return day.replace(year=day.year - years, day=28)
 
 
+# Survey (Washington Group style) answers kept on each person, in json_ext.raw or json_ext.
+# 0 means no difficulty; a positive code (1, 2, 3...) records a difficulty; blank or a negative
+# "missing" marker (-999999999) records nothing.
+DISABILITY_FIELDS = (
+    "disability_albinism", "disability_hearing", "disability_memory", "disability_mobility",
+    "disability_mute", "disability_selfcare", "disability_visual",
+)
+POSITIVE_CODE = r"^\s*0*[1-9][0-9]*(\.0*)?\s*$"
+WORKING_AGE = (18, 65)
+
+
+def _disability_q(prefix):
+    condition = Q()
+    for field in DISABILITY_FIELDS:
+        condition |= Q(**{f"{prefix}json_ext__raw__{field}__regex": POSITIVE_CODE})
+        condition |= Q(**{f"{prefix}json_ext__{field}__regex": POSITIVE_CODE})
+    return condition
+
+
+def with_disability_flag(query, prefix=""):
+    """Annotate `disabled`; a missing answer never matches, so it counts as no recorded disability."""
+    return query.annotate(disabled=Case(When(_disability_q(prefix), then=Value(True)),
+                                        default=Value(False), output_field=BooleanField()))
+
+
+def has_disability(json_ext):
+    import re
+    json_ext = json_ext if isinstance(json_ext, dict) else {}
+    raw = json_ext.get("raw") if isinstance(json_ext.get("raw"), dict) else {}
+    return any(re.match(POSITIVE_CODE, str(source.get(field)))
+               for source in (raw, json_ext) for field in DISABILITY_FIELDS if source.get(field) is not None)
+
+
+def age_on(dob, day):
+    return day.year - dob.year - ((day.month, day.day) < (dob.month, dob.day)) if dob else None
+
+
 def with_eligible_member(households):
+    """Households with at least one member aged 18-65 who has no recorded disability."""
     as_of = today()
-    members = GroupIndividual.objects.filter(
+    members = with_disability_flag(GroupIndividual.objects.filter(
         group_id=OuterRef("pk"), is_deleted=False, individual__is_deleted=False,
-        individual__dob__gt=years_before(as_of, 66), individual__dob__lte=years_before(as_of, 18),
-    )
+        individual__dob__gt=years_before(as_of, WORKING_AGE[1] + 1),
+        individual__dob__lte=years_before(as_of, WORKING_AGE[0]),
+    ), "individual__").filter(disabled=False)
     return households.filter(Exists(members))
 
 
-def registration_locations(programme):
-    roots = set(programme.registration_districts.values_list("pk", flat=True)) or {programme.location_id}
+def descendants(roots):
     locations = set(roots)
     while roots:
         roots = set(Location.objects.filter(parent_id__in=roots, validity_to__isnull=True)
@@ -90,9 +129,221 @@ def registration_locations(programme):
     return locations
 
 
+LOCATION_TYPES = {"R": "Region", "D": "District", "W": "Ward", "V": "Village"}
+LINEAGE = "parent__parent__parent"
+
+
+def lineage(location):
+    """The location and its ancestors, nearest first (village, ward, district, region)."""
+    chain, seen = [], set()
+    while location is not None and location.pk not in seen:
+        seen.add(location.pk)
+        chain.append(location)
+        location = location.parent
+    return chain
+
+
+def under(location_ids, prefix="location"):
+    """Records whose location is one of `location_ids` or lies beneath one (a household's village is at most three
+    levels below a region)."""
+    ids = list(location_ids)
+    condition, path = Q(**{f"{prefix}_id__in": ids}), prefix
+    for _ in range(3):
+        path += "__parent"
+        condition |= Q(**{f"{path}_id__in": ids})
+    return condition
+
+
+def operating_locations(programme):
+    """Where a programme operates, as last approved; a pending change has no effect."""
+    if programme is None:
+        return []
+    return list(programme.operating_locations.filter(validity_to__isnull=True).select_related(LINEAGE).order_by("type", "name"))
+
+
+def registration_paas(programme):
+    """The locations a programme registers households in: its approved operating locations."""
+    return operating_locations(programme)
+
+
+def assigned_locations(user):
+    """The locations assigned to the signed-in account (any level, region to village), or None when the account may
+    work everywhere: an administrator, or an installation without row security."""
+    if not settings.ROW_SECURITY or getattr(user, "is_imis_admin", False) or getattr(user, "is_superuser", False):
+        return None
+    interactive = getattr(user, "i_user", None)
+    if interactive is None:
+        return []
+    from location.models import UserDistrict
+    return list(Location.objects.filter(validity_to__isnull=True, pk__in=UserDistrict.objects.filter(
+        user=interactive, validity_to__isnull=True).values("location_id")).select_related(LINEAGE).order_by("type", "name"))
+
+
+def overlapping(first, second):
+    """The locations where two sets of locations overlap: each location of one set that lies within (or is) a
+    location of the other. Nested locations are kept at their deepest level."""
+    first_ids, second_ids = {loc.pk for loc in first}, {loc.pk for loc in second}
+    result = {}
+    for location in first:
+        if any(ancestor.pk in second_ids for ancestor in lineage(location)):
+            result[location.pk] = location
+    for location in second:
+        if any(ancestor.pk in first_ids for ancestor in lineage(location)):
+            result[location.pk] = location
+    # a location beneath another overlap location adds nothing
+    return [location for location in result.values()
+            if not any(ancestor.pk in result for ancestor in lineage(location)[1:])]
+
+
+def location_label(location):
+    """"Mbulumbulu (Ward), Karatu, Arusha"."""
+    names = [loc.name for loc in lineage(location)]
+    return f"{names[0]} ({LOCATION_TYPES.get(location.type, location.type)})" + "".join(f", {name}" for name in names[1:])
+
+
+class RegistrationArea:
+    """Where a user may register households for a programme: where their assigned location and the programme's
+    approved operating locations overlap. `reason` says why there is nowhere."""
+
+    def __init__(self, user, programme):
+        self.approved = operating_locations(programme)
+        self.assigned = assigned_locations(user)
+        self.overlap = self.approved if self.assigned is None else overlapping(self.assigned, self.approved)
+        if self.assigned == []:
+            self.reason = "NO_ASSIGNMENT"
+        elif not self.approved:
+            self.reason = "NO_PROGRAMME_LOCATIONS"
+        elif not self.overlap:
+            self.reason = "NO_OVERLAP"
+        else:
+            self.reason = None
+
+    @property
+    def ids(self):
+        return [location.pk for location in self.overlap]
+
+    def households(self, query, prefix="location"):
+        return query.filter(under(self.ids, prefix))
+
+    @property
+    def message(self):
+        if self.reason == "NO_ASSIGNMENT":
+            return ("Your account has no assigned location, so you cannot register households. Ask your system "
+                    "administrator to assign the region, district, ward or village you work in.")
+        if self.reason == "NO_PROGRAMME_LOCATIONS":
+            return ("This programme has no approved operating locations yet, so households cannot be registered. A "
+                    "programme manager must set them under Public Works → Programme locations, and another user must "
+                    "approve them.")
+        if self.reason == "NO_OVERLAP":
+            return (f"Your assigned location ({'; '.join(location_label(loc) for loc in self.assigned)}) is outside "
+                    f"the locations this programme operates in, so there are no households for you to register.")
+        return ""
+
+    def require(self):
+        if self.reason:
+            raise ValidationError(self.message)
+        return self
+
+    def as_dict(self):
+        def rows(locations):
+            return [{"id": loc.pk, "name": loc.name, "code": loc.code, "type": loc.type, "label": location_label(loc)}
+                    for loc in locations]
+        return {"assigned": None if self.assigned is None else rows(self.assigned), "approved": rows(self.approved),
+                "overlap": rows(self.overlap), "reason": self.reason, "message": self.message}
+
+
 def pmt_eligible(score, cutoff):
     """Equality is ineligible: this programme explicitly targets ABOVE cutoff."""
     return number(score, "Household PMT score") > number(cutoff, "PMT cutoff")
+
+
+def household_cutoff(programme, household):
+    """The programme's own cut-off, or else the one the household's latest PMT run used (`pmt_cutoff_used`)."""
+    if programme is not None and programme.pmt_cutoff is not None:
+        return programme.pmt_cutoff
+    value = (household.json_ext or {}).get("pmt_cutoff_used")
+    return None if value in (None, "") else number(value, "Household PMT cutoff")
+
+
+def paa_region(districts):
+    """The region a programme sits in: the one region of its PAAs, or the first PAA's when they span several."""
+    regions = [district.parent for district in districts if district.parent is not None]
+    return regions[0] if regions else None
+
+
+def plan_programme(user, benefit_plan, districts, lock=False, households=True):
+    """The PWP programme of a household benefit plan, set up on first use with the plan's name and dates.
+
+    Its PMT cut-off stays empty, so each household is judged against its own PMT cut-off; the PAAs chosen at
+    registration are added to its registration area. With `households=False` (setting up only where a plan operates)
+    any type of plan may have one.
+    """
+    query = PwpProgramme.objects.filter(benefit_plan=benefit_plan)
+    if lock:
+        query = query.select_for_update()
+    programme = query.first()
+    if programme is None:
+        if households and benefit_plan.type != "GROUP":
+            raise ValidationError("Only household benefit plans register households.")
+        from individual.apps import IndividualConfig
+        if households and benefit_plan.code == getattr(IndividualConfig, "pct_benefit_plan_code", None):
+            raise ValidationError("Select a dedicated PWP benefit programme, separate from PCT.")
+        code, suffix = benefit_plan.code[:32], 1
+        while PwpProgramme.objects.filter(code=code).exists():
+            suffix += 1
+            code = f"{benefit_plan.code[:28]}-{suffix}"
+        start = benefit_plan.date_valid_from.date() if benefit_plan.date_valid_from else today()
+        end = benefit_plan.date_valid_to.date() if benefit_plan.date_valid_to else start
+        programme = PwpProgramme(created_by=user, benefit_plan=benefit_plan, code=code, name=benefit_plan.name,
+                                 location=paa_region(districts), start_date=start, end_date=max(start, end))
+        # no cut-off of its own: each household's own PMT cut-off applies; its location follows its approved
+        # operating locations
+        programme.full_clean(exclude=["pmt_cutoff", "location"])
+        programme.save()
+        event(user, programme, "create_programme", comment="Set up for the household benefit plan.")
+    elif not programme.is_active:
+        raise ValidationError("This PWP programme is inactive.")
+    if programme.location_id is None and districts:
+        programme.location = paa_region(districts)
+        programme.save(update_fields=["location", "updated_at"])
+    if districts:
+        programme.registration_districts.add(*districts)
+    return programme
+
+
+def common_region(locations):
+    regions = {ancestor.pk: ancestor for location in locations for ancestor in lineage(location) if ancestor.type == "R"}
+    return next(iter(regions.values())) if len(regions) == 1 else None
+
+
+def within_user_area(user, locations):
+    """Each location lies within the user's assigned locations (always, for administrators)."""
+    assigned = assigned_locations(user)
+    if assigned is None:
+        return True
+    ids = {loc.pk for loc in assigned}
+    return all(any(ancestor.pk in ids for ancestor in lineage(location)) for location in locations)
+
+
+def propose_locations(user, programme, locations, note=""):
+    """Submit a programme's operating locations for review (maker). They take effect only once approved."""
+    if programme.location_changes.filter(status=PwpLocationChange.PENDING).exists():
+        raise ValidationError("A change to this programme's locations is already awaiting review. Wait for the "
+                              "decision, or withdraw it, before proposing another.")
+    chosen = {location.pk: location for location in locations}
+    # a location inside another chosen one adds nothing
+    locations = [location for location in chosen.values()
+                 if not any(ancestor.pk in chosen for ancestor in lineage(location)[1:])]
+    if not locations:
+        raise ValidationError("Choose at least one location where the programme operates.")
+    current = sorted(programme.operating_locations.values_list("pk", flat=True))
+    if sorted(location.pk for location in locations) == current:
+        raise ValidationError("These are already the programme's approved locations.")
+    change = PwpLocationChange.objects.create(created_by=user, programme=programme, previous_location_ids=current,
+                                              note=str(note or "").strip())
+    change.locations.set(locations)
+    event(user, change, "submit_locations", comment=change.note)
+    return change
 
 
 def event(user, obj, action, previous="", comment=""):
@@ -132,6 +383,10 @@ def execute(user, action, data):
         "configure_programme": "gql_pwp_programme_manage_perms",
         "update_registration_criteria": "gql_pwp_programme_manage_perms",
         "register_households": "gql_pwp_capture_perms",
+        "register_plan_households": "gql_pwp_capture_perms",
+        "submit_programme_locations": "gql_pwp_location_submit_perms",
+        "withdraw_programme_locations": "gql_pwp_location_submit_perms",
+        "review_programme_locations": "gql_pwp_location_approve_perms",
         "capture_spd": "gql_pwp_capture_perms", "resubmit_spd": "gql_pwp_capture_perms",
         "create_muster": "gql_pwp_capture_perms", "save_attendance": "gql_pwp_capture_perms",
         "submit_muster": "gql_pwp_capture_perms", "generate_payroll": "gql_pwp_payroll_perms",
@@ -141,6 +396,50 @@ def execute(user, action, data):
     if action not in permissions:
         raise ValidationError("Unknown PWP action.")
     require(user, permissions[action])
+    if action == "submit_programme_locations":
+        from social_protection.models import BenefitPlan
+        plan = BenefitPlan.objects.get(pk=data["benefit_plan_id"], is_deleted=False)
+        ids = {int(pk) for pk in data.get("location_ids") or []}
+        locations = list(Location.objects.filter(pk__in=ids, validity_to__isnull=True, type__in=LOCATION_TYPES)
+                         .select_related(LINEAGE))
+        if len(locations) != len(ids):
+            raise ValidationError("One or more of the chosen locations no longer exist.")
+        if not within_user_area(user, locations):
+            raise ValidationError("Choose locations within your own assigned location.")
+        programme = plan_programme(user, plan, [], lock=True, households=False)
+        change = propose_locations(user, programme, locations, data.get("note", ""))
+        return {"id": str(change.pk), "status": change.status, "programme_id": str(programme.pk)}
+    if action in ("withdraw_programme_locations", "review_programme_locations"):
+        change = PwpLocationChange.objects.select_for_update().select_related("programme").get(pk=data["id"])
+        if change.status != PwpLocationChange.PENDING:
+            raise ValidationError("This change has already been decided or withdrawn.")
+        previous = change.status
+        if action == "withdraw_programme_locations":
+            if change.created_by_id != user.pk:
+                raise PermissionDenied("Only the user who submitted this change can withdraw it.")
+            change.status = PwpLocationChange.WITHDRAWN
+        else:
+            if change.created_by_id == user.pk:
+                raise ValidationError("You submitted this change, so another user must review it.")
+            decision, comment = data.get("decision"), str(data.get("comment", "")).strip()
+            if decision not in (PwpLocationChange.APPROVED, PwpLocationChange.RETURNED):
+                raise ValidationError("Choose APPROVED or RETURNED.")
+            locations = list(change.locations.select_related(LINEAGE))
+            if not within_user_area(user, locations):
+                raise ValidationError("These locations are outside your own assigned location, so you cannot review them.")
+            if decision == PwpLocationChange.RETURNED and not comment:
+                raise ValidationError("Explain what the maker must change.")
+            if decision == PwpLocationChange.APPROVED:
+                programme = PwpProgramme.objects.select_for_update().get(pk=change.programme_id)
+                programme.operating_locations.set(locations)
+                if programme.location_id is None:
+                    programme.location = common_region(locations)
+                    programme.save(update_fields=["location", "updated_at"])
+            change.status, change.review_comment = decision, comment
+            change.reviewed_by, change.reviewed_at = user, timezone.now()
+        change.save()
+        event(user, change, action, previous, data.get("comment", ""))
+        return {"id": str(change.pk), "status": change.status, "programme_id": str(change.programme_id)}
     if action in ("update_wage_settings", "update_working_day_settings"):
         programme = programme_for(user, data["programme_id"], lock=True)
         model = PwpWageSettings if action == "update_wage_settings" else PwpWorkingDaySettings
@@ -215,44 +514,64 @@ def execute(user, action, data):
             obj.full_clean()
             obj.save()
         obj.registration_districts.set(districts)
+        # where the programme operates is proposed for review like any other location change
+        proposed = districts or [location]
+        if sorted(loc.pk for loc in proposed) != sorted(obj.operating_locations.values_list("pk", flat=True)):
+            propose_locations(user, obj, proposed, "Proposed with the programme's registration criteria.")
         if action == "update_registration_criteria":
             event(user, obj, action, comment=json.dumps(previous_criteria))
             return {"id": str(obj.pk)}
-    elif action == "register_households":
-        programme = programme_for(user, data["programme_id"], lock=True)
+    elif action in ("register_households", "register_plan_households"):
+        if action == "register_plan_households":
+            from social_protection.models import BenefitPlan
+            plan = BenefitPlan.objects.get(pk=data["benefit_plan_id"], is_deleted=False)
+            if plan.type != "GROUP":
+                raise ValidationError("Only household benefit plans register households.")
+            programme = PwpProgramme.objects.select_for_update().filter(benefit_plan=plan).first()
+            if programme is not None and not programme.is_active:
+                raise ValidationError("This PWP programme is inactive.")
+        else:
+            programme = programme_for(user, data["programme_id"], lock=True)
+        # only where the facilitator's assigned location and the programme's approved locations overlap
+        area = RegistrationArea(user, programme).require()
         ids = {UUID(str(pk)) for pk in data["household_ids"]}
         if not ids or len(ids) > 500:
             raise ValidationError("Select between 1 and 500 households.")
-        households = list(Group.get_queryset(Group.objects.select_for_update().filter(pk__in=ids, is_deleted=False), user))
+        households = list(Group.objects.select_for_update().filter(pk__in=ids, is_deleted=False))
         if len(households) != len(ids):
-            raise ValidationError("One or more households are unavailable in your location scope.")
+            raise ValidationError("One or more households no longer exist.")
+        inside = set(area.households(Group.objects.filter(pk__in=ids)).values_list("pk", flat=True))
+        outside = sorted(household.code for household in households if household.pk not in inside)
+        if outside:
+            raise ValidationError(f"Household {outside[0]} is outside the area you can register in: where your "
+                                  f"assigned location and the programme's approved locations overlap.")
         registered = set(programme.households.filter(household_id__in=ids).values_list("household_id", flat=True))
         new_ids = ids - registered
         if new_ids and programme.households.count() + len(new_ids) > MAX_REGISTERED_HOUSEHOLDS:
             raise ValidationError(f"A programme can register at most {MAX_REGISTERED_HOUSEHOLDS:,} households.")
-        allowed_locations = registration_locations(programme)
         households_with_workers = set(with_eligible_member(Group.objects.filter(pk__in=new_ids)).values_list("pk", flat=True))
         from social_protection.models import GroupBeneficiary
         for household in households:
             if household.pk in registered:
                 continue
             score = (household.json_ext or {}).get("pmt_score_household")
-            if household.location_id not in allowed_locations or not pmt_eligible(score, programme.pmt_cutoff):
-                raise ValidationError(f"Household {household.code} must be in the programme area and strictly above its PMT cutoff.")
+            cutoff = household_cutoff(programme, household)
+            if cutoff is None or not pmt_eligible(score, cutoff):
+                raise ValidationError(f"Household {household.code} must be strictly above its PMT cutoff.")
             if household.pk not in households_with_workers:
-                raise ValidationError(f"Household {household.code} must have a member aged 18–65.")
+                raise ValidationError(f"Household {household.code} must have a member aged 18–65 without a recorded disability.")
             beneficiary = GroupBeneficiary.objects.filter(group=household, benefit_plan=programme.benefit_plan, is_deleted=False).first()
             if beneficiary and beneficiary.status != "ACTIVE":
                 raise ValidationError(f"Household {household.code} has an inactive programme enrolment. Resolve it before registration.")
             if not beneficiary:
                 beneficiary = GroupBeneficiary(group=household, benefit_plan=programme.benefit_plan,
-                    status="ACTIVE", json_ext={"pwp_programme_id": str(programme.pk), "pmt_score": str(score), "pmt_cutoff": str(programme.pmt_cutoff)})
+                    status="ACTIVE", json_ext={"pwp_programme_id": str(programme.pk), "pmt_score": str(score), "pmt_cutoff": str(cutoff)})
                 beneficiary.save(user=user)
             obj, created = PwpHousehold.objects.get_or_create(programme=programme, household=household,
-                defaults={"created_by": user, "beneficiary": beneficiary, "pmt_score": score, "cutoff_used": programme.pmt_cutoff})
+                defaults={"created_by": user, "beneficiary": beneficiary, "pmt_score": score, "cutoff_used": cutoff})
             if created:
                 event(user, obj, action)
-        return {"registered": len(households)}
+        return {"registered": len(households), "programme_id": str(programme.pk)}
     elif action == "capture_spd":
         programme = programme_for(user, data["programme_id"], lock=True)
         reference = UUID(str(data["client_reference"]))

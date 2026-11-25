@@ -31,10 +31,10 @@ from public_works_programs.gql_queries import (
 from public_works_programs.models import PaySheet, PaySheetLine, ProjectActivity, WorkAttendance
 
 
-from .workflow_schema import PwpWorkflowQuery, ExecutePwp
+from .workflow_schema import PwpWorkflowQuery, PwpRegistrationQuery, PwpPlanRegistrationQuery, PwpLocationQuery, ExecutePwp
 
 
-class Query(PwpWorkflowQuery, graphene.ObjectType):
+class Query(PwpWorkflowQuery, PwpRegistrationQuery, PwpPlanRegistrationQuery, PwpLocationQuery, graphene.ObjectType):
     work_attendance = OrderedDjangoFilterConnectionField(
         WorkAttendanceGQLType,
         orderBy=graphene.List(of_type=graphene.String),
