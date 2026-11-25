@@ -8,9 +8,9 @@ from individual.models import Group
 
 from .apps import PublicWorksProgramsConfig as Config
 from . import approvals
-from .workflow import listed_members, programme_for, region_of, require, scoped, today
+from .workflow import listed_members, programme_for, rate_for, region_of, require, scoped, today
 from .workflow_models import (PwpDailyAttendance, PwpHousehold, PwpMuster, PwpMusterDay, PwpParticipant, PwpPayrollBatch,
-                              PwpProgramme,
+                              PwpProgramme, PwpProgrammeMonth, PwpWageRate,
                               PwpWageSettings, PwpWorkflowEvent, PwpWorkingDaySettings)
 from .workflow_schema import _households_with_members, _page, _place, _user_name
 
@@ -152,7 +152,8 @@ class PwpMusterQuery(graphene.ObjectType):
         if search:
             musters = musters.filter(Q(spd__name__icontains=search) | Q(spd__location__name__icontains=search))
         total = musters.count()
-        page = musters.select_related("spd__programme", "spd__location__parent__parent__parent", "payroll").annotate(
+        page = musters.select_related("spd__programme", "spd__location__parent__parent__parent", "payroll",
+                                      "programme_month").annotate(
             days_completed=Count("days", filter=Q(days__status=PwpMusterDay.COMPLETED), distinct=True),
             present=Count("attendance", filter=Q(attendance__present=True), distinct=True),
         ).order_by("-year", "-month", "spd__name", "pk")[offset:offset + first]
@@ -160,6 +161,7 @@ class PwpMusterQuery(graphene.ObjectType):
         return {"total_count": total, "programmes": [{"id": str(p.pk), "code": p.code, "name": p.name} for p in programmes[:200]],
                 "musters": [{
                     "id": str(muster.pk), "year": muster.year, "month": muster.month, "status": muster.status,
+                    "programme_month": muster.programme_month.number if muster.programme_month_id else None,
                     "maximum_days": muster.maximum_days, "days_completed": muster.days_completed,
                     "present": muster.present, "daily_wage": str(muster.daily_wage),
                     "amount": str(muster.present * muster.daily_wage),
@@ -175,11 +177,31 @@ class PwpMusterQuery(graphene.ObjectType):
         programmes = scoped(PwpProgramme.objects.filter(is_active=True), user).order_by("name")
         wages = {wage.programme_id: wage for wage in PwpWageSettings.objects.filter(programme__in=programmes)}
         limits = {limit.programme_id: limit for limit in PwpWorkingDaySettings.objects.filter(programme__in=programmes)}
-        return {"programmes": [{
-            "id": str(programme.pk), "code": programme.code, "name": programme.name,
-            "wage": _setting(wages.get(programme.pk), ["daily_wage"]),
-            "working_days": _setting(limits.get(programme.pk), ["maximum_monthly_days", "maximum_total_days"]),
-        } for programme in programmes[:500]]}
+        rates, months = {}, {}
+        for rate in PwpWageRate.objects.filter(programme__in=programmes).order_by("-effective_from"):
+            rates.setdefault(rate.programme_id, []).append({
+                "id": str(rate.pk), "effective_from": str(rate.effective_from)[:7], "daily_wage": str(rate.daily_wage),
+                "started": rate.effective_from <= today()})
+        for month in PwpProgrammeMonth.objects.filter(programme__in=programmes).annotate(
+                used=Count("musters")).order_by("number"):
+            months.setdefault(month.programme_id, []).append({
+                "id": str(month.pk), "number": month.number, "period": f"{month.year}-{month.month:02d}",
+                "is_active": month.is_active, "muster_rolls": month.used})
+        day = today()
+        rows = []
+        for programme in programmes[:500]:
+            current = rate_for(programme.pk, day.year, day.month)
+            wage = _setting(wages.get(programme.pk), ["daily_wage"])
+            if wage is not None and current is not None:
+                wage["daily_wage"] = str(current)
+            rows.append({
+                "id": str(programme.pk), "code": programme.code, "name": programme.name,
+                "start_date": str(programme.start_date), "end_date": str(programme.end_date),
+                "wage": wage, "wage_rates": rates.get(programme.pk, []),
+                "working_days": _setting(limits.get(programme.pk), ["maximum_monthly_days", "maximum_total_days"]),
+                "months": months.get(programme.pk, []),
+            })
+        return {"programmes": rows}
 
     pwp_muster = GenericScalar(
         muster_id=graphene.UUID(required=True),
@@ -241,6 +263,7 @@ class PwpMusterQuery(graphene.ObjectType):
         events = PwpWorkflowEvent.objects.filter(object_id=muster.pk).select_related("created_by").order_by("-created_at")
         result = {
             "id": str(muster.pk), "year": muster.year, "month": muster.month, "status": muster.status,
+            "programme_month": muster.programme_month.number if muster.programme_month_id else None,
             "maximum_days": muster.maximum_days, "maximum_monthly_days": muster.maximum_monthly_days,
             "maximum_total_days": muster.maximum_total_days, "daily_wage": str(muster.daily_wage),
             "payroll_id": str(muster.payroll_id) if muster.payroll_id else None,

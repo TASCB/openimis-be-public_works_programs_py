@@ -34,6 +34,33 @@ class PwpWageSettings(PwpRecord):
     daily_wage = models.DecimalField(max_digits=18, decimal_places=2)
 
 
+class PwpWageRate(PwpRecord):
+    """A programme's daily wage from a month on. A muster roll takes the rate in force for its own month (the latest
+    one starting on or before it), never today's; PwpWageSettings mirrors the rate in force now."""
+    programme = models.ForeignKey(PwpProgramme, on_delete=models.PROTECT, related_name="wage_rates")
+    effective_from = models.DateField()  # always the first day of a month
+    daily_wage = models.DecimalField(max_digits=18, decimal_places=2)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["programme", "effective_from"], name="pwp_one_wage_rate_per_month")]
+
+
+class PwpProgrammeMonth(PwpRecord):
+    """Month 1, 2, 3... of a programme (its cohort calendar). Once a programme has months, its muster rolls are for
+    one of its active months. A month in use can be deactivated, not deleted."""
+    programme = models.ForeignKey(PwpProgramme, on_delete=models.PROTECT, related_name="programme_months")
+    number = models.PositiveSmallIntegerField()
+    year = models.PositiveSmallIntegerField()
+    month = models.PositiveSmallIntegerField()
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["programme", "number"], name="pwp_unique_programme_month_number"),
+            models.UniqueConstraint(fields=["programme", "year", "month"], name="pwp_unique_programme_calendar_month"),
+        ]
+
+
 class PwpWorkingDaySettings(PwpRecord):
     programme = models.OneToOneField(PwpProgramme, on_delete=models.PROTECT, related_name="working_day_settings")
     maximum_monthly_days = models.PositiveSmallIntegerField()
@@ -94,6 +121,8 @@ class PwpMuster(PwpRecord):
     daily_wage = models.DecimalField(max_digits=18, decimal_places=2)
     status = models.CharField(max_length=24, default="DRAFT")
     approval_request = models.UUIDField(null=True, blank=True)
+    programme_month = models.ForeignKey(PwpProgrammeMonth, null=True, blank=True, on_delete=models.PROTECT,
+                                        related_name="musters")
     paa_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
     tmu_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
     # the payroll of its programme, region and month (several muster rolls share it)

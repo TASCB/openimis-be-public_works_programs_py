@@ -230,12 +230,19 @@ class PwpSubprojectQuery(graphene.ObjectType):
                 "participant__individual", "participant__enrollment__household", "replacement",
                 "replacement_enrollment__household", "created_by").order_by("-created_at")[:100]],
         }
+        # the programme's months this subproject can have muster rolls for (empty: any month of its dates)
+        result["programme_months"] = [{"id": str(month.pk), "number": month.number, "period": f"{month.year}-{month.month:02d}"}
+                                      for month in spd.programme.programme_months.filter(is_active=True).order_by("number")
+                                      if (month.year, month.month) >= (spd.start_date.year, spd.start_date.month)
+                                      and (month.year, month.month) <= (spd.end_date.year, spd.end_date.month)]
+        result["has_programme_months"] = spd.programme.programme_months.exists()
         limits = getattr(spd.programme, "working_day_settings", None)
         result["working_day_limit"] = limits.maximum_monthly_days if limits else None
         result["available_households"] = spd_households(spd).filter(
             household__in=Group.get_queryset(None, user)).count()
         result["muster_rolls"] = [{
             "id": str(muster.pk), "year": muster.year, "month": muster.month, "status": muster.status,
+            "programme_month": muster.programme_month.number if muster.programme_month_id else None,
             "maximum_days": muster.maximum_days, "daily_wage": str(muster.daily_wage),
             "days_captured": muster.days_captured, "days_completed": muster.days_completed, "present": muster.present,
             "payroll_id": str(muster.payroll_id) if muster.payroll_id else None,

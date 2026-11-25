@@ -17,7 +17,7 @@ from . import approvals
 from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster,
                               PwpDailyAttendance, PwpWorkflowEvent, PwpLocationChange, PwpParticipantList,
                               PwpParticipant, PwpSector, PwpSectorChange, PwpMusterDay, PwpPayrollBatch,
-                              PwpParticipantChange)
+                              PwpParticipantChange, PwpWageRate, PwpProgrammeMonth)
 
 
 MAX_REGISTERED_HOUSEHOLDS = 75_000
@@ -667,6 +667,10 @@ def worker_for(enrollment, worker_id, work_date):
 def execute(user, action, data):
     permissions = {
         "update_wage_settings": "gql_pwp_settings_manage_perms",
+        "delete_wage_rate": "gql_pwp_settings_manage_perms",
+        "save_programme_month": "gql_pwp_settings_manage_perms",
+        "delete_programme_month": "gql_pwp_settings_manage_perms",
+        "generate_programme_months": "gql_pwp_settings_manage_perms",
         "update_working_day_settings": "gql_pwp_settings_manage_perms",
         "create_programme": "gql_pwp_programme_manage_perms",
         "configure_programme": "gql_pwp_programme_manage_perms",
@@ -741,6 +745,12 @@ def execute(user, action, data):
         change.save()
         event(user, change, action, previous, data.get("comment", ""))
         return {"id": str(change.pk), "status": change.status, "programme_id": str(change.programme_id)}
+    if action == "update_wage_settings":
+        return save_wage_rate(user, data)
+    if action == "delete_wage_rate":
+        return delete_wage_rate(user, data)
+    if action in ("save_programme_month", "delete_programme_month", "generate_programme_months"):
+        return programme_months_action(user, action, data)
     if action in ("update_wage_settings", "update_working_day_settings"):
         programme = programme_for(user, data["programme_id"], lock=True)
         model = PwpWageSettings if action == "update_wage_settings" else PwpWorkingDaySettings
@@ -1010,8 +1020,15 @@ def execute(user, action, data):
         if existing:
             return {"id": str(existing.pk), "status": existing.status}
         programme_for(user, spd.programme_id, lock=True)
-        wage = PwpWageSettings.objects.filter(programme_id=spd.programme_id).first()
+        wage = rate_for(spd.programme_id, year, month)
         limits = PwpWorkingDaySettings.objects.filter(programme_id=spd.programme_id).first()
+        programme_month = None
+        if PwpProgrammeMonth.objects.filter(programme_id=spd.programme_id).exists():
+            programme_month = PwpProgrammeMonth.objects.filter(programme_id=spd.programme_id, year=year, month=month,
+                                                               is_active=True).first()
+            if programme_month is None:
+                raise ValidationError(f"{first:%B %Y} is not one of the programme's active months. Choose a programme "
+                                      f"month, or add it under Public Works → Wage & working days.")
         if wage is None or limits is None:
             raise ValidationError("A PWP settings administrator must configure this programme’s wage rate and working-day limits before muster rolls can be created.")
         days = min(limits.maximum_monthly_days, (min(last, spd.end_date) - max(first, spd.start_date)).days + 1)
@@ -1021,7 +1038,7 @@ def execute(user, action, data):
                 raise ValidationError(f"Choose between 1 and {days} working days for this month.")
             days = chosen
         obj, created = PwpMuster.objects.get_or_create(spd=spd, year=year, month=month,
-            defaults={"created_by": user, "maximum_days": days, "daily_wage": wage.daily_wage,
+            defaults={"created_by": user, "maximum_days": days, "daily_wage": wage, "programme_month": programme_month,
                       "maximum_monthly_days": limits.maximum_monthly_days, "maximum_total_days": limits.maximum_total_days})
         if not created:
             return {"id": str(obj.pk), "status": obj.status}
@@ -1277,3 +1294,123 @@ def apply_participant_change(change):
         PwpParticipant.objects.create(created_by=change.created_by, participant_list=change.participant_list,
                                       enrollment=change.replacement_enrollment, individual=change.replacement,
                                       joined_on=change.effective_date)
+
+
+def month_start(value):
+    """The first day of a month given as YYYY-MM or a date."""
+    text = str(value or "").strip()
+    try:
+        year, month = (int(part) for part in text.split("-")[:2])
+        return datetime.date(year, month, 1)
+    except (ValueError, TypeError):
+        raise ValidationError("Choose the month the rate starts (YYYY-MM).")
+
+
+def rate_for(programme_id, year, month):
+    """The daily wage in force for a month: the latest rate starting on or before it, or else the programme's
+    current rate (programmes set up before rates had dates)."""
+    rate = PwpWageRate.objects.filter(programme_id=programme_id, effective_from__lte=datetime.date(year, month, 1)).order_by(
+        "-effective_from").first()
+    if rate is not None:
+        return rate.daily_wage
+    if PwpWageRate.objects.filter(programme_id=programme_id).exists():
+        return None  # rates start after this month
+    current = PwpWageSettings.objects.filter(programme_id=programme_id).first()
+    return current.daily_wage if current else None
+
+
+def _sync_current_wage(user, programme):
+    """Keep PwpWageSettings (read by older screens) on the rate in force this month."""
+    day = today()
+    wage = rate_for(programme.pk, day.year, day.month)
+    current = PwpWageSettings.objects.filter(programme=programme).first()
+    if wage is None:
+        return
+    if current is None:
+        PwpWageSettings.objects.create(programme=programme, created_by=user, daily_wage=wage)
+    elif current.daily_wage != wage:
+        current.daily_wage = wage
+        current.save()
+
+
+def save_wage_rate(user, data):
+    """A daily wage from a month on (this month when none is given). Muster rolls already created keep the rate they
+    took; new ones take the rate in force for their own month."""
+    programme = programme_for(user, data["programme_id"], lock=True)
+    wage = number(data["daily_wage"], "Daily wage", Decimal("0.01"))
+    start = month_start(data.get("effective_from") or today().strftime("%Y-%m"))
+    if not PwpWageRate.objects.filter(programme=programme).exists():
+        # the first dated rate: whatever was in force so far becomes the rate from the programme's start
+        current = PwpWageSettings.objects.filter(programme=programme).first()
+        opening = programme.start_date.replace(day=1)
+        if current is not None and start > opening:
+            PwpWageRate.objects.create(programme=programme, created_by=user, effective_from=opening,
+                                       daily_wage=current.daily_wage)
+    rate = PwpWageRate.objects.filter(programme=programme, effective_from=start).first()
+    before = str(rate.daily_wage) if rate else None
+    if rate is None:
+        rate = PwpWageRate(programme=programme, created_by=user, effective_from=start)
+    rate.daily_wage = wage
+    rate.full_clean()
+    rate.save()
+    _sync_current_wage(user, programme)
+    event(user, programme, "update_wage_settings",
+          comment=json.dumps({"from": start.isoformat(), "before": before, "after": str(wage)}))
+    return {"id": str(rate.pk), "programme_id": str(programme.pk)}
+
+
+def delete_wage_rate(user, data):
+    """Only a rate that has not started yet can be removed; past rates are history."""
+    rate = PwpWageRate.objects.select_for_update().select_related("programme").get(pk=data["id"])
+    programme_for(user, rate.programme_id, lock=True)
+    if rate.effective_from <= today():
+        raise ValidationError("A rate already in force stays in the history. Add a new rate from a later month instead.")
+    rate.delete()
+    _sync_current_wage(user, rate.programme)
+    event(user, rate.programme, "delete_wage_rate", comment=f"{rate.effective_from:%B %Y}: {rate.daily_wage}")
+    return {"id": str(data["id"]), "deleted": True}
+
+
+def programme_months_action(user, action, data):
+    if action == "generate_programme_months":
+        programme = programme_for(user, data["programme_id"], lock=True)
+        taken = set(programme.programme_months.values_list("year", "month"))
+        number_ = (programme.programme_months.aggregate(n=Max("number"))["n"] or 0)
+        day, created = programme.start_date.replace(day=1), 0
+        while day <= programme.end_date:
+            if (day.year, day.month) not in taken:
+                number_ += 1
+                PwpProgrammeMonth.objects.create(created_by=user, programme=programme, number=number_, year=day.year,
+                                                 month=day.month)
+                created += 1
+            day = (day + datetime.timedelta(days=32)).replace(day=1)
+        event(user, programme, action, comment=f"{created} months added")
+        return {"programme_id": str(programme.pk), "created": created}
+    if action == "delete_programme_month":
+        month = PwpProgrammeMonth.objects.select_for_update().get(pk=data["id"])
+        programme_for(user, month.programme_id, lock=True)
+        if month.musters.exists():
+            raise ValidationError(f"Month {month.number} has muster rolls. Deactivate it instead of deleting it.")
+        month.delete()
+        return {"id": str(data["id"]), "deleted": True}
+    programme = programme_for(user, data["programme_id"], lock=True)
+    month = PwpProgrammeMonth.objects.select_for_update().get(pk=data["id"], programme=programme) if data.get("id") \
+        else PwpProgrammeMonth(created_by=user, programme=programme)
+    number_ = int(data["number"])
+    year, calendar_month = (int(part) for part in str(data["period"]).split("-")[:2])
+    if not 1 <= number_ <= 120 or not 2020 <= year <= 2100 or not 1 <= calendar_month <= 12:
+        raise ValidationError("Choose a month number from 1 to 120 and a calendar month.")
+    if month.pk and month.musters.exists() and (month.year, month.month) != (year, calendar_month):
+        raise ValidationError(f"Month {month.number} has muster rolls, so its calendar month cannot change.")
+    others = PwpProgrammeMonth.objects.filter(programme=programme).exclude(pk=month.pk)
+    if others.filter(number=number_).exists():
+        raise ValidationError(f"The programme already has a Month {number_}.")
+    if others.filter(year=year, month=calendar_month).exists():
+        raise ValidationError(f"{datetime.date(year, calendar_month, 1):%B %Y} is already a programme month.")
+    month.number, month.year, month.month = number_, year, calendar_month
+    month.is_active = bool(data.get("is_active", True))
+    month.full_clean()
+    month.save()
+    event(user, programme, action, comment=f"Month {month.number}: {datetime.date(year, calendar_month, 1):%B %Y}"
+                                            f"{'' if month.is_active else ' (inactive)'}")
+    return {"id": str(month.pk), "programme_id": str(programme.pk)}
