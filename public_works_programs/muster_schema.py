@@ -7,8 +7,8 @@ from graphene.types.generic import GenericScalar
 from individual.models import Group
 
 from .apps import PublicWorksProgramsConfig as Config
-from .workflow import listed_members, require, scoped, today
-from .workflow_models import (PwpDailyAttendance, PwpHousehold, PwpMuster, PwpMusterDay, PwpProgramme,
+from .workflow import listed_members, programme_for, region_of, require, scoped, today
+from .workflow_models import (PwpDailyAttendance, PwpHousehold, PwpMuster, PwpMusterDay, PwpPayrollBatch, PwpProgramme,
                               PwpWageSettings, PwpWorkflowEvent, PwpWorkingDaySettings)
 from .workflow_schema import _households_with_members, _page, _place, _user_name
 
@@ -26,7 +26,7 @@ def _suggested_date(muster, used):
     return str(candidate) if first <= candidate <= last else None
 
 
-def _payroll_options(user, muster):
+def _payroll_options(user, programme):
     from contribution_plan.models import PaymentPlan
     from django.contrib.contenttypes.models import ContentType
     from payment_cycle.models import PaymentCycle
@@ -36,7 +36,7 @@ def _payroll_options(user, muster):
     plan_type = ContentType.objects.get_for_model(BenefitPlan)
     return {
         "payment_plans": [{"id": str(plan.pk), "name": plan.name, "code": plan.code} for plan in PaymentPlan.objects.filter(
-            is_deleted=False, benefit_plan_id=str(muster.spd.programme.benefit_plan_id), benefit_plan_type=plan_type)],
+            is_deleted=False, benefit_plan_id=str(programme.benefit_plan_id), benefit_plan_type=plan_type)],
         "payment_cycles": [{"id": str(cycle.pk), "code": cycle.code, "start_date": str(cycle.start_date),
                             "end_date": str(cycle.end_date)} for cycle in PaymentCycle.objects.filter(
             is_deleted=False, status="ACTIVE").order_by("-start_date")[:100]],
@@ -64,6 +64,69 @@ class PwpMusterQuery(graphene.ObjectType):
         description="Muster rolls of the user's area, newest month first, with progress, amount and payroll.")
     pwp_programme_settings = GenericScalar(
         description="Each active programme with its daily wage and working-day limits, or none when not set.")
+
+    pwp_payroll_periods = GenericScalar(
+        programme_id=graphene.UUID(),
+        description="Each programme, region and month with muster rolls: how many are approved and waiting, still "
+                    "open or paid, what an approved period comes to, and its payroll once generated.")
+    pwp_payroll_options = GenericScalar(programme_id=graphene.UUID(required=True))
+
+    def resolve_pwp_payroll_periods(self, info, programme_id=None):
+        user = info.context.user
+        require(user, "gql_work_attendance_search_perms")
+        musters = scoped(PwpMuster.objects.filter(spd__programme__is_active=True), user, "spd__location").select_related(
+            "spd__programme", "spd__location__parent__parent__parent")
+        if programme_id:
+            musters = musters.filter(spd__programme_id=programme_id)
+        present = {row["muster_id"]: row for row in PwpDailyAttendance.objects.filter(
+            muster__in=musters, present=True).values("muster_id").annotate(days=Count("pk"))}
+        households = {}
+        for muster_id, enrollment_id in PwpDailyAttendance.objects.filter(muster__in=musters, present=True).values_list(
+                "muster_id", "enrollment_id").distinct():
+            households.setdefault(muster_id, set()).add(enrollment_id)
+        batches = {(b.programme_id, b.region_id, b.year, b.month): b for b in PwpPayrollBatch.objects.select_related(
+            "payroll", "created_by")}
+        periods = {}
+        for muster in musters:
+            region = region_of(muster.spd.location)
+            if region is None:
+                continue
+            key = (muster.spd.programme_id, region.pk, muster.year, muster.month)
+            period = periods.setdefault(key, {
+                "programme": {"id": str(muster.spd.programme_id), "code": muster.spd.programme.code,
+                              "name": muster.spd.programme.name},
+                "region": {"id": region.pk, "name": region.name}, "year": muster.year, "month": muster.month,
+                "musters": 0, "approved": 0, "open": [], "paid": 0, "present_days": 0, "amount": 0,
+                "households": set()})
+            period["musters"] += 1
+            days = present.get(muster.pk, {}).get("days", 0)
+            if muster.payroll_id:
+                period["paid"] += 1
+            elif muster.status == "APPROVED":
+                period["approved"] += 1
+                period["present_days"] += days
+                period["amount"] += days * muster.daily_wage
+                period["households"] |= households.get(muster.pk, set())
+            else:
+                period["open"].append({"id": str(muster.pk), "spd": muster.spd.name, "status": muster.status})
+        rows = []
+        for key, period in periods.items():
+            batch = batches.get(key)
+            period["households"] = len(period.pop("households"))
+            period["amount"] = str(period["amount"])
+            period["state"] = "PAID" if batch else "WAITING" if period["open"] else "READY" if period["approved"] else "EMPTY"
+            period["payroll"] = None if batch is None else {
+                "id": str(batch.payroll_id), "name": batch.payroll.name, "status": str(batch.payroll.status),
+                "households": batch.households, "present_days": batch.present_days, "amount": str(batch.amount),
+                "generated_by": _user_name(batch.created_by), "generated_at": batch.created_at.isoformat()}
+            rows.append(period)
+        rows.sort(key=lambda row: (-row["year"], -row["month"], row["programme"]["code"], row["region"]["name"]))
+        return {"periods": rows, "can_generate": user.has_perms(Config.gql_pwp_payroll_perms)}
+
+    def resolve_pwp_payroll_options(self, info, programme_id):
+        user = info.context.user
+        require(user, "gql_pwp_payroll_perms")
+        return _payroll_options(user, programme_for(user, programme_id))
 
     def resolve_pwp_musters(self, info, programme_id=None, status=None, period=None, search=None, first=None,
                             offset=None):
@@ -192,9 +255,9 @@ class PwpMusterQuery(graphene.ObjectType):
                         "from_status": event.from_status, "to_status": event.to_status, "comment": event.comment,
                         "by": _user_name(event.created_by), "at": event.created_at.isoformat()} for event in events[:200]],
         }
+        region = region_of(spd.location)
+        result["region"] = {"id": region.pk, "name": region.name} if region else None
         if muster.payroll_id:
             payroll = muster.payroll
             result["payroll"] = {"id": str(payroll.pk), "name": payroll.name, "status": str(payroll.status)}
-        elif muster.status == "APPROVED" and permissions["payroll"]:
-            result.update(_payroll_options(user, muster))
         return result

@@ -212,27 +212,34 @@ class PwpWorkflowTest(TestCase):
         with self.assertRaises(ValidationError):
             self.attendance(muster, work_date=datetime.date.today() + datetime.timedelta(days=1))
 
+    def region_payroll(self, **overrides):
+        from public_works_programs.workflow import region_of
+        data = {"programme_id": self.programme.pk, "region_id": region_of(self.location).pk, "year": self.day.year,
+                "month": self.day.month, "payment_plan_id": self.payment_plan.pk, "payment_cycle_id": self.cycle.pk,
+                "payment_method": self.payment_method, **overrides}
+        return execute(self.paa, "generate_region_payroll", data)
+
     def test_approved_attendance_is_locked_and_payroll_uses_exact_days(self):
         from payroll.services import PayrollService
         muster = self.muster()
         self.attendance(muster)
-        with self.assertRaises(ValidationError):
-            execute(self.paa, "generate_payroll", {"id": muster.pk})
+        with self.assertRaisesMessage(ValidationError, "must be approved first"):
+            self.region_payroll()
         execute(self.paa, "submit_muster", {"id": muster.pk})
         execute(self.paa, "paa_muster", {"id": muster.pk, "decision": "APPROVED"})
         execute(self.tmu, "tmu_muster", {"id": muster.pk, "decision": "APPROVED"})
         with self.assertRaises(ValidationError):
             self.attendance(muster)
         with patch.object(PayrollService, "create_accept_payroll_task") as task:
-            result = execute(self.paa, "generate_payroll", {"id": muster.pk, "payment_plan_id": self.payment_plan.pk,
-                "payment_cycle_id": self.cycle.pk, "payment_method": self.payment_method})
-            retry = execute(self.paa, "generate_payroll", {"id": muster.pk})
+            result = self.region_payroll()
             task.assert_called_once()
-        self.assertEqual(result["payroll_id"], retry["payroll_id"])
+        with self.assertRaisesMessage(ValidationError, "already exists"):
+            self.region_payroll()
         payroll = Payroll.objects.get(pk=result["payroll_id"])
         self.assertEqual(payroll.payment_plan_id, self.payment_plan.pk)
         self.assertEqual(payroll.payment_cycle_id, self.cycle.pk)
         self.assertEqual(BenefitConsumption.objects.get(type="PWP").amount, Decimal("3000"))
+        self.assertEqual(PwpMuster.objects.get(pk=muster.pk).payroll_id, payroll.pk)
         with self.assertRaises(ValidationError):
             execute(self.tmu, "tmu_muster", {"id": muster.pk, "decision": "RETURNED", "comment": "Fix"})
 
@@ -317,16 +324,14 @@ class PwpWorkflowTest(TestCase):
             self.attendance(muster)
 
     def test_payroll_rejects_payment_plan_for_another_programme(self):
-        from contribution_plan.models import PaymentPlan
         muster = self.muster()
         self.attendance(muster)
         execute(self.paa, "submit_muster", {"id": muster.pk})
         execute(self.paa, "paa_muster", {"id": muster.pk, "decision": "APPROVED"})
         execute(self.tmu, "tmu_muster", {"id": muster.pk, "decision": "APPROVED"})
-        with self.assertRaises(PaymentPlan.DoesNotExist):
-            execute(self.paa, "generate_payroll", {"id": muster.pk, "payment_plan_id": uuid4(),
-                "payment_cycle_id": self.cycle.pk, "payment_method": self.payment_method})
-        self.assertFalse(Payroll.objects.filter(name__startswith="PWP Road repair").exists())
+        with self.assertRaisesMessage(ValidationError, "payment plan of this programme"):
+            self.region_payroll(payment_plan_id=uuid4())
+        self.assertFalse(Payroll.objects.filter(name__startswith="PWP PWP-TEST").exists())
 
     def test_programme_registration_does_not_require_wage_or_days(self):
         # Reuse the benefit plan after removing only the unreferenced test programme.

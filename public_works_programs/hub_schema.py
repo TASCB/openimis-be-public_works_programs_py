@@ -54,8 +54,8 @@ class PwpHubQuery(graphene.ObjectType):
             {"page": "musterRolls", "filter": "RETURNED"}, rights["capture"])
         add("recording", by_muster.get("DRAFT", 0), "Muster rolls still recording attendance",
             {"page": "musterRolls", "filter": "DRAFT"}, rights["capture"])
-        add("payroll", awaiting_payroll, "Approved muster rolls without a payroll",
-            {"page": "musterRolls", "filter": "AWAITING_PAYROLL"}, rights["payroll"])
+        add("payroll", awaiting_payroll, "Approved muster rolls waiting for their region's payroll",
+            {"page": "payrolls"}, rights["payroll"])
         if rights["settings"]:
             programmes = scoped(PwpProgramme.objects.filter(is_active=True), user)
             missing = programmes.exclude(pk__in=PwpWageSettings.objects.values("programme_id")).count() + \

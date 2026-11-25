@@ -15,7 +15,7 @@ from location.models import Location, LocationManager
 from .apps import PublicWorksProgramsConfig as Config
 from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster,
                               PwpDailyAttendance, PwpWorkflowEvent, PwpLocationChange, PwpParticipantList,
-                              PwpParticipant, PwpSector, PwpSectorChange, PwpMusterDay)
+                              PwpParticipant, PwpSector, PwpSectorChange, PwpMusterDay, PwpPayrollBatch)
 
 
 MAX_REGISTERED_HOUSEHOLDS = 75_000
@@ -671,7 +671,7 @@ def execute(user, action, data):
         "capture_spd": "gql_pwp_capture_perms", "resubmit_spd": "gql_pwp_capture_perms",
         "update_spd": "gql_pwp_capture_perms", "delete_spd": "gql_pwp_capture_perms",
         "create_muster": "gql_pwp_capture_perms", "save_attendance": "gql_pwp_capture_perms",
-        "submit_muster": "gql_pwp_capture_perms", "generate_payroll": "gql_pwp_payroll_perms",
+        "submit_muster": "gql_pwp_capture_perms", "generate_region_payroll": "gql_pwp_payroll_perms",
         "paa_spd": "gql_pwp_paa_approve_perms", "tmu_spd": "gql_pwp_tmu_approve_perms",
         "paa_muster": "gql_pwp_paa_approve_perms", "tmu_muster": "gql_pwp_tmu_approve_perms",
         "save_participants": "gql_pwp_capture_perms", "submit_participants": "gql_pwp_capture_perms",
@@ -969,6 +969,8 @@ def execute(user, action, data):
         participant_list.save()
         event(user, participant_list, action, previous, data.get("comment", ""))
         return {"id": str(participant_list.pk), "status": participant_list.status}
+    elif action == "generate_region_payroll":
+        return generate_region_payroll(user, data)
     elif action == "create_muster":
         spd = scoped(PwpSpd.objects.select_for_update(), user).get(pk=data["spd_id"])
         if spd.status != "APPROVED":
@@ -1023,12 +1025,6 @@ def execute(user, action, data):
             if obj.payroll_id:
                 raise ValidationError("Attendance is already included in payroll.")
             approve(user, obj, action.startswith("paa"), data)
-        elif action == "generate_payroll":
-            if obj.status != "APPROVED":
-                raise ValidationError("PAA and TMU must approve attendance before payroll generation.")
-            if obj.payroll_id:
-                return {"id": str(obj.pk), "payroll_id": str(obj.payroll_id), "status": obj.status}
-            generate_payroll(user, obj, data)
         obj.full_clean()
         obj.save()
         event(user, obj, action, previous, data.get("comment", ""))
@@ -1056,50 +1052,100 @@ def approve(user, obj, paa, data):
         obj.status = "TMU_REVIEW" if paa else "APPROVED"
 
 
-def generate_payroll(user, muster, data):
-    """Use the existing payroll approval, payment and reconciliation pipeline."""
-    from payroll.models import Payroll, PayrollBenefitConsumption, BenefitConsumption
-    from payroll.services import PayrollService
-    records = list(muster.attendance.filter(present=True).values("enrollment_id").annotate(days=Count("id")))
-    if not records:
-        raise ValidationError("There are no payable attendance days in this muster.")
+def region_of(location):
+    """The region a location lies in (itself when it is one)."""
+    return next((place for place in lineage(location) if place.type == "R"), None)
+
+
+def period_musters(programme_id, region_id, year, month):
+    """Every muster roll of the programme's subprojects in the region for that month, whoever can see them: a payroll
+    is complete only if none is left out."""
+    return PwpMuster.objects.filter(spd__programme_id=programme_id, year=year, month=month).filter(
+        under([region_id], "spd__location"))
+
+
+def generate_region_payroll(user, data):
+    """One payroll for a programme's region and month, through the existing payroll approval, payment and
+    reconciliation pipeline. Every muster roll of that region and month must be approved first, because the region
+    and month can never be paid twice. Each household is paid once, for its present days on all those muster rolls,
+    at each roll's own daily wage, through its primary recipient or head."""
     from contribution_plan.models import PaymentPlan
-    from payment_cycle.models import PaymentCycle
     from django.contrib.contenttypes.models import ContentType
-    from social_protection.models import BenefitPlan
+    from payment_cycle.models import PaymentCycle
+    from payroll.models import BenefitConsumption, PaymentPoint, Payroll, PayrollBenefitConsumption
     from payroll.payments_registry import PaymentMethodStorage
-    from payroll.models import PaymentPoint
-    plan = PaymentPlan.objects.get(pk=data["payment_plan_id"], is_deleted=False,
-        benefit_plan_id=str(muster.spd.programme.benefit_plan_id),
-        benefit_plan_type=ContentType.objects.get_for_model(BenefitPlan))
-    cycle = PaymentCycle.objects.get(pk=data["payment_cycle_id"], is_deleted=False, status="ACTIVE")
-    dates = list(muster.attendance.filter(present=True).values_list("work_date", flat=True))
+    from payroll.services import PayrollService
+    from social_protection.models import BenefitPlan
+
+    programme = programme_for(user, data["programme_id"], lock=True)
+    region = Location.objects.get(pk=data["region_id"], type="R", validity_to__isnull=True)
+    year, month = int(data["year"]), int(data["month"])
+    label = f"{region.name} {datetime.date(year, month, 1):%B %Y}"
+    if PwpPayrollBatch.objects.filter(programme=programme, region=region, year=year, month=month).exists():
+        raise ValidationError(f"The {label} payroll of {programme.code} already exists. A region and month are paid once.")
+    musters = list(period_musters(programme.pk, region.pk, year, month).select_for_update(of=("self",)).select_related("spd"))
+    still_open = [muster.spd.name for muster in musters if muster.status != "APPROVED"]
+    if still_open:
+        raise ValidationError(f"Every {label} muster roll must be approved first; still open: "
+                              f"{', '.join(still_open[:5])}{' and more' if len(still_open) > 5 else ''}.")
+    if not musters:
+        raise ValidationError(f"There is no {label} muster roll to pay.")
+    if any(muster.payroll_id for muster in musters):
+        raise ValidationError(f"Some {label} muster rolls are already in a payroll.")
+    totals = {}
+    for row in PwpDailyAttendance.objects.filter(muster__in=musters, present=True).values(
+            "enrollment_id", "muster__daily_wage").annotate(days=Count("id")):
+        entry = totals.setdefault(row["enrollment_id"], {"days": 0, "amount": Decimal(0)})
+        entry["days"] += row["days"]
+        entry["amount"] += row["days"] * row["muster__daily_wage"]
+    if not totals:
+        raise ValidationError(f"The {label} muster rolls have no present days to pay.")
+
+    plan = PaymentPlan.objects.filter(pk=data.get("payment_plan_id"), is_deleted=False,
+                                      benefit_plan_id=str(programme.benefit_plan_id),
+                                      benefit_plan_type=ContentType.objects.get_for_model(BenefitPlan)).first()
+    if plan is None:
+        raise ValidationError("Choose a payment plan of this programme's benefit plan.")
+    cycle = PaymentCycle.objects.filter(pk=data.get("payment_cycle_id"), is_deleted=False, status="ACTIVE").first()
+    if cycle is None:
+        raise ValidationError("Choose an active payment cycle.")
+    dates = list(PwpDailyAttendance.objects.filter(muster__in=musters, present=True).values_list("work_date", flat=True))
     if not cycle.start_date <= min(dates) <= max(dates) <= cycle.end_date:
-        raise ValidationError("The payment cycle must cover all payable work dates.")
-    method = data["payment_method"]
-    if not PaymentMethodStorage.get_chosen_payment_method(method):
+        raise ValidationError("The payment cycle must cover every paid work date of the month.")
+    method = data.get("payment_method")
+    if not method or not PaymentMethodStorage.get_chosen_payment_method(method):
         raise ValidationError("Select a configured payroll payment method.")
     point = None
     if data.get("payment_point_id"):
         point = scoped(PaymentPoint.objects.filter(is_deleted=False), user).get(pk=data["payment_point_id"])
-    payroll = Payroll(name=f"PWP {muster.spd.name} {muster.year}-{muster.month:02d}",
-        payment_plan=plan, payment_cycle=cycle, payment_method=method, payment_point=point)
+
+    payroll = Payroll(name=f"PWP {programme.code} {label}", payment_plan=plan, payment_cycle=cycle,
+                      payment_method=method, payment_point=point)
     payroll.save(user=user)
-    for record in records:
-        enrollment = PwpHousehold.objects.get(pk=record["enrollment_id"])
-        members = GroupIndividual.objects.filter(group_id=enrollment.household_id,
-            is_deleted=False, individual__is_deleted=False).select_related("individual")
+    due = datetime.date(year, month, calendar.monthrange(year, month)[1])
+    for enrollment in PwpHousehold.objects.filter(pk__in=list(totals)).select_related("household"):
+        members = GroupIndividual.objects.filter(group_id=enrollment.household_id, is_deleted=False,
+                                                 individual__is_deleted=False)
         recipient = members.filter(recipient_type="PRIMARY").first() or members.filter(role="HEAD").first()
         if not recipient:
-            raise ValidationError("Every payable household must have a primary recipient or household head.")
-        benefit = BenefitConsumption(individual_id=recipient.individual_id,
-            code=f"PWP-{muster.pk}-{enrollment.pk}",
-            date_due=datetime.date(muster.year, muster.month, calendar.monthrange(muster.year, muster.month)[1]),
-            amount=Decimal(record["days"]) * muster.daily_wage, type="PWP",
-            json_ext={"pwp_muster_id": str(muster.pk), "pwp_household_id": str(enrollment.pk),
-                      "days_worked": record["days"], "daily_wage": str(muster.daily_wage)})
+            raise ValidationError(f"Household {enrollment.household.code} has no primary recipient or head to pay.")
+        total = totals[enrollment.pk]
+        benefit = BenefitConsumption(individual_id=recipient.individual_id, code=f"PWP-{payroll.pk}-{enrollment.pk}",
+                                     date_due=due, amount=total["amount"], type="PWP",
+                                     json_ext={"pwp_household_id": str(enrollment.pk), "days_worked": total["days"],
+                                               "pwp_muster_ids": [str(muster.pk) for muster in musters],
+                                               "region": region.name, "period": f"{year}-{month:02d}"})
         benefit.save(user=user)
-        link = PayrollBenefitConsumption(payroll=payroll, benefit=benefit)
-        link.save(user=user)
+        PayrollBenefitConsumption(payroll=payroll, benefit=benefit).save(user=user)
     PayrollService(user).create_accept_payroll_task(payroll.pk, {})
-    muster.payroll = payroll
+    PwpMuster.objects.filter(pk__in=[muster.pk for muster in musters]).update(payroll=payroll)
+    batch = PwpPayrollBatch.objects.create(
+        created_by=user, programme=programme, region=region, year=year, month=month, payroll=payroll,
+        households=len(totals), present_days=sum(total["days"] for total in totals.values()),
+        amount=sum(total["amount"] for total in totals.values()))
+    comment = f"{payroll.name}: {batch.households} households, {batch.present_days} days, TZS {batch.amount}"
+    event(user, batch, "generate_payroll", comment=comment)
+    for muster in musters:
+        event(user, muster, "generate_payroll", muster.status, comment)
+    return {"id": str(batch.pk), "payroll_id": str(payroll.pk), "households": batch.households,
+            "present_days": batch.present_days, "amount": str(batch.amount)}

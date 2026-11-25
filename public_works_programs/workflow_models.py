@@ -93,7 +93,8 @@ class PwpMuster(PwpRecord):
     status = models.CharField(max_length=24, default="DRAFT")
     paa_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
     tmu_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
-    payroll = models.OneToOneField("payroll.Payroll", null=True, blank=True, on_delete=models.PROTECT, related_name="pwp_muster")
+    # the payroll of its programme, region and month (several muster rolls share it)
+    payroll = models.ForeignKey("payroll.Payroll", null=True, blank=True, on_delete=models.PROTECT, related_name="pwp_musters")
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["spd", "year", "month"], name="pwp_unique_spd_month")]
@@ -211,3 +212,20 @@ class PwpSectorChange(PwpRecord):
     class Meta:
         constraints = [models.UniqueConstraint(fields=["sector"], condition=models.Q(status="PENDING"),
                                                name="pwp_one_pending_sector_change")]
+
+
+class PwpPayrollBatch(PwpRecord):
+    """The one payroll of a programme's region for a month: every approved muster roll of the programme's subprojects
+    in that region, paid per household. A region and month are never paid twice."""
+    programme = models.ForeignKey(PwpProgramme, on_delete=models.PROTECT, related_name="payroll_batches")
+    region = models.ForeignKey("location.Location", on_delete=models.PROTECT, related_name="+")
+    year = models.PositiveSmallIntegerField()
+    month = models.PositiveSmallIntegerField()
+    payroll = models.OneToOneField("payroll.Payroll", on_delete=models.PROTECT, related_name="pwp_batch")
+    households = models.PositiveIntegerField(default=0)
+    present_days = models.PositiveIntegerField(default=0)
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["programme", "region", "year", "month"],
+                                               name="pwp_one_payroll_per_region_month")]
