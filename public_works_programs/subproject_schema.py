@@ -177,16 +177,19 @@ class PwpSubprojectQuery(graphene.ObjectType):
             "tmu_approved_by": _user_name(participant_list.tmu_approved_by) if participant_list.tmu_approved_by_id else None,
             "own": participant_list.created_by_id == user.pk,
         }
+        limits = getattr(spd.programme, "working_day_settings", None)
+        result["working_day_limit"] = limits.maximum_monthly_days if limits else None
         result["available_households"] = spd_households(spd).filter(
             household__in=Group.get_queryset(None, user)).count()
         result["muster_rolls"] = [{
             "id": str(muster.pk), "year": muster.year, "month": muster.month, "status": muster.status,
             "maximum_days": muster.maximum_days, "daily_wage": str(muster.daily_wage),
-            "days_captured": muster.days_captured, "present": muster.present,
+            "days_captured": muster.days_captured, "days_completed": muster.days_completed, "present": muster.present,
             "payroll_id": str(muster.payroll_id) if muster.payroll_id else None,
         } for muster in spd.musters.annotate(
-            days_captured=Count("attendance__work_date", distinct=True),
-            present=Count("attendance", filter=Q(attendance__present=True)),
+            days_captured=Count("days", distinct=True),
+            days_completed=Count("days", filter=Q(days__status="COMPLETED"), distinct=True),
+            present=Count("attendance", filter=Q(attendance__present=True), distinct=True),
         ).order_by("-year", "-month")]
         names = {spd.pk: "Subproject"}
         if participant_list:

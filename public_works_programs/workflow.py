@@ -15,7 +15,7 @@ from location.models import Location, LocationManager
 from .apps import PublicWorksProgramsConfig as Config
 from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster,
                               PwpDailyAttendance, PwpWorkflowEvent, PwpLocationChange, PwpParticipantList,
-                              PwpParticipant, PwpSector, PwpSectorChange)
+                              PwpParticipant, PwpSector, PwpSectorChange, PwpMusterDay)
 
 
 MAX_REGISTERED_HOUSEHOLDS = 75_000
@@ -543,6 +543,105 @@ def withdraw_sector_change(user, data):
     return {"id": str(change.pk), "status": change.status}
 
 
+def listed_members(spd):
+    """{enrollment id: set of individual ids} on the SPD's approved participant list."""
+    listed = {}
+    for enrollment_id, individual_id in PwpParticipant.objects.filter(
+            participant_list__spd=spd, participant_list__status=PwpParticipantList.APPROVED,
+    ).values_list("enrollment_id", "individual_id"):
+        listed.setdefault(enrollment_id, set()).add(individual_id)
+    return listed
+
+
+def save_day(user, muster, data):
+    """Record one working day of a muster roll: for each listed household the member who worked, or absent.
+
+    Days are recorded in order (Day 1 to N). `complete` closes the day, which needs every listed household recorded;
+    otherwise the day is saved as in progress. Older clients send no `day_number`: the date's day, or the next one,
+    is used and completed.
+    """
+    if muster.status not in ("DRAFT", "RETURNED") or muster.payroll_id:
+        raise ValidationError("Attendance is locked. Return the muster for correction first.")
+    spd = muster.spd
+    work_date = date(data["work_date"])
+    if (work_date.year, work_date.month) != (muster.year, muster.month) or work_date > today() \
+            or not spd.start_date <= work_date <= spd.end_date:
+        raise ValidationError("Attendance must be within the muster month and SPD dates, and cannot be in the future.")
+    on_date = muster.days.filter(work_date=work_date).first()
+    if data.get("day_number") in (None, ""):
+        used = set(muster.days.values_list("day_number", flat=True))
+        day_number = on_date.day_number if on_date else next(
+            (number for number in range(1, muster.maximum_days + 1) if number not in used), muster.maximum_days + 1)
+        complete = bool(data.get("complete", True))
+    else:
+        day_number, complete = int(data["day_number"]), bool(data.get("complete", False))
+    if not 1 <= day_number <= muster.maximum_days:
+        raise ValidationError(f"This muster roll has {muster.maximum_days} working days; all are already recorded."
+                              if data.get("day_number") in (None, "") else
+                              f"Choose a day between Day 1 and Day {muster.maximum_days}.")
+    if on_date and on_date.day_number != day_number:
+        raise ValidationError(f"{work_date:%d %b %Y} is already Day {on_date.day_number} of this muster roll.")
+    completed_before = set(muster.days.filter(day_number__lt=day_number, status=PwpMusterDay.COMPLETED)
+                           .values_list("day_number", flat=True))
+    missing = next((number for number in range(1, day_number) if number not in completed_before), None)
+    if missing:
+        raise ValidationError(f"Complete Day {missing} first: days are recorded in order.")
+    if not complete and muster.days.filter(day_number__gt=day_number).exists():
+        raise ValidationError(f"Later days are already recorded, so Day {day_number} must stay completed.")
+
+    entries = data.get("entries") or []
+    if not isinstance(entries, list) or len(entries) > 2000:
+        raise ValidationError("Provide the households' attendance as a list.")
+    listed = listed_members(spd)
+    rows, seen = [], set()
+    for entry in entries:
+        enrollment = PwpHousehold.objects.select_related("household").get(
+            pk=entry["enrollment_id"], programme_id=spd.programme_id, household__is_deleted=False,
+            beneficiary__is_deleted=False, beneficiary__status="ACTIVE")
+        if enrollment.pk not in listed:
+            raise ValidationError(f"Household {enrollment.household.code} is not on this SPD's approved participant list.")
+        if enrollment.pk in seen or not isinstance(entry.get("present"), bool):
+            raise ValidationError("Provide each household once and mark present or absent.")
+        seen.add(enrollment.pk)
+        present = entry["present"]
+        remarks = str(entry.get("remarks") or "").strip()
+        if len(remarks) > 1000:
+            raise ValidationError("Keep remarks to 1,000 characters.")
+        worker = worker_for(enrollment, entry.get("worker_id"), work_date) if present else None
+        if present:
+            if worker.pk not in listed[enrollment.pk]:
+                raise ValidationError(f"{worker.first_name} {worker.last_name} is not a registered participant of this SPD.")
+            name = f"{worker.first_name} {worker.last_name}"
+            if PwpDailyAttendance.objects.filter(enrollment=enrollment, present=True, work_date=work_date).exclude(
+                    muster=muster).exists():
+                raise ValidationError(f"Household {enrollment.household.code} already worked on {work_date:%d %b %Y} at "
+                                      f"another worksite.")
+            worked = PwpDailyAttendance.objects.filter(worker=worker, present=True,
+                                                       muster__spd__programme_id=spd.programme_id).exclude(
+                muster=muster, work_date=work_date)
+            if worked.count() >= muster.maximum_total_days:
+                raise ValidationError(f"{name} has reached the programme limit of {muster.maximum_total_days} working days.")
+            if worked.filter(work_date__year=muster.year, work_date__month=muster.month).count() >= muster.maximum_monthly_days:
+                raise ValidationError(f"{name} has reached the monthly limit of {muster.maximum_monthly_days} working days.")
+        rows.append(PwpDailyAttendance(created_by=user, muster=muster, enrollment=enrollment, worker=worker,
+                                       work_date=work_date, present=present, remarks=remarks))
+    if complete and set(listed) - seen:
+        raise ValidationError(f"Record every household before completing Day {day_number}: "
+                              f"{len(set(listed) - seen)} not recorded yet.")
+    day = muster.days.filter(day_number=day_number).first()
+    if day and day.work_date != work_date:
+        muster.attendance.filter(work_date=day.work_date).delete()
+    muster.attendance.filter(work_date=work_date).delete()
+    PwpDailyAttendance.objects.bulk_create(rows)
+    if day is None:
+        day = PwpMusterDay(created_by=user, muster=muster, day_number=day_number)
+    day.work_date = work_date
+    day.status = PwpMusterDay.COMPLETED if complete else PwpMusterDay.CAPTURED
+    day.completed_at = timezone.now() if complete else None
+    day.save()
+    return day
+
+
 def worker_for(enrollment, worker_id, work_date):
     membership = GroupIndividual.objects.select_related("individual").filter(
         group_id=enrollment.household_id, individual_id=worker_id, is_deleted=False,
@@ -872,6 +971,11 @@ def execute(user, action, data):
         if wage is None or limits is None:
             raise ValidationError("A PWP settings administrator must configure this programme’s wage rate and working-day limits before muster rolls can be created.")
         days = min(limits.maximum_monthly_days, (min(last, spd.end_date) - max(first, spd.start_date)).days + 1)
+        if data.get("working_days") not in (None, ""):
+            chosen = int(data["working_days"])
+            if not 1 <= chosen <= days:
+                raise ValidationError(f"Choose between 1 and {days} working days for this month.")
+            days = chosen
         obj, created = PwpMuster.objects.get_or_create(spd=spd, year=year, month=month,
             defaults={"created_by": user, "maximum_days": days, "daily_wage": wage.daily_wage,
                       "maximum_monthly_days": limits.maximum_monthly_days, "maximum_total_days": limits.maximum_total_days})
@@ -883,50 +987,16 @@ def execute(user, action, data):
         programme_for(user, obj.spd.programme_id, lock=True)
         previous = obj.status
         if action == "save_attendance":
-            if obj.status not in ("DRAFT", "RETURNED") or obj.payroll_id:
-                raise ValidationError("Attendance is locked. Return the muster for correction first.")
-            day = date(data["work_date"])
-            if (day.year, day.month) != (obj.year, obj.month) or day > today() or not obj.spd.start_date <= day <= obj.spd.end_date:
-                raise ValidationError("Attendance must be within the muster month and SPD dates, and cannot be in the future.")
-            entries = data["entries"]
-            if not isinstance(entries, list) or not entries or len(entries) > 500:
-                raise ValidationError("Provide between 1 and 500 household attendance entries.")
-            seen = set()
-            listed = {}
-            for enrollment_id, individual_id in PwpParticipant.objects.filter(
-                    participant_list__spd=obj.spd, participant_list__status=PwpParticipantList.APPROVED,
-            ).values_list("enrollment_id", "individual_id"):
-                listed.setdefault(enrollment_id, set()).add(individual_id)
-            for entry in entries:
-                enrollment = PwpHousehold.objects.select_related("household").get(
-                    pk=entry["enrollment_id"], programme_id=obj.spd.programme_id, household__is_deleted=False,
-                    beneficiary__is_deleted=False, beneficiary__status="ACTIVE")
-                if enrollment.pk not in listed:
-                    raise ValidationError(f"Household {enrollment.household.code} is not on this SPD's approved "
-                                          f"participant list.")
-                if enrollment.pk in seen or not isinstance(entry.get("present"), bool):
-                    raise ValidationError("Provide each household once and mark present or absent.")
-                seen.add(enrollment.pk)
-                present = entry["present"]
-                worker = worker_for(enrollment, entry.get("worker_id"), day) if present else None
-                if present and worker.pk not in listed[enrollment.pk]:
-                    raise ValidationError(f"{worker.first_name} {worker.last_name} is not a registered participant of "
-                                          f"this SPD.")
-                other = PwpDailyAttendance.objects.filter(enrollment=enrollment, present=True).exclude(muster=obj, work_date=day)
-                if present:
-                    if other.filter(work_date=day).exists():
-                        raise ValidationError("This household already worked on this date at another worksite.")
-                    if other.count() >= obj.maximum_total_days:
-                        raise ValidationError("This household has reached the programme working day limit.")
-                    if other.filter(work_date__year=obj.year, work_date__month=obj.month).count() >= obj.maximum_monthly_days:
-                        raise ValidationError("This household has reached the monthly working day limit.")
-                PwpDailyAttendance.objects.update_or_create(muster=obj, enrollment=enrollment, work_date=day,
-                    defaults={"created_by": user, "worker": worker, "present": present})
-            if obj.attendance.values("work_date").distinct().count() > obj.maximum_days:
-                raise ValidationError("The muster exceeds its configured working days.")
+            day = save_day(user, obj, data)
+            data = dict(data, comment=f"Day {day.day_number} · {day.work_date:%d %b %Y} · "
+                                      f"{'completed' if day.status == PwpMusterDay.COMPLETED else 'in progress'}")
         elif action == "submit_muster":
             if obj.status not in ("DRAFT", "RETURNED") or not obj.attendance.exists():
                 raise ValidationError("Capture attendance before submitting a draft or returned muster.")
+            completed = obj.days.filter(status=PwpMusterDay.COMPLETED).count()
+            if completed < obj.maximum_days:
+                raise ValidationError(f"Complete all {obj.maximum_days} working days before submitting "
+                                      f"({completed} completed so far).")
             obj.status = "PAA_REVIEW"
         elif action in ("paa_muster", "tmu_muster"):
             if obj.payroll_id:

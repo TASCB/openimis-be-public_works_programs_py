@@ -124,12 +124,31 @@ class PwpParticipant(PwpRecord):
         constraints = [models.UniqueConstraint(fields=["participant_list", "individual"], name="pwp_unique_spd_participant")]
 
 
+class PwpMusterDay(PwpRecord):
+    """One working day of a muster roll (Day 1 to N), recorded in order: a day opens once the one before it is
+    completed, and completing a day needs every listed household marked present or absent."""
+    CAPTURED, COMPLETED = "CAPTURED", "COMPLETED"
+
+    muster = models.ForeignKey(PwpMuster, on_delete=models.CASCADE, related_name="days")
+    day_number = models.PositiveSmallIntegerField()
+    work_date = models.DateField()
+    status = models.CharField(max_length=16, default=CAPTURED)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["muster", "day_number"], name="pwp_unique_muster_day_number"),
+            models.UniqueConstraint(fields=["muster", "work_date"], name="pwp_unique_muster_day_date"),
+        ]
+
+
 class PwpDailyAttendance(PwpRecord):
     muster = models.ForeignKey(PwpMuster, on_delete=models.PROTECT, related_name="attendance")
     enrollment = models.ForeignKey(PwpHousehold, on_delete=models.PROTECT)
     worker = models.ForeignKey("individual.Individual", null=True, blank=True, on_delete=models.PROTECT)
     work_date = models.DateField()
     present = models.BooleanField(default=False)
+    remarks = models.CharField(max_length=1000, blank=True)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["muster", "enrollment", "work_date"], name="pwp_unique_household_work_day")]

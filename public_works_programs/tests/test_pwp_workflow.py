@@ -93,7 +93,8 @@ class PwpWorkflowTest(TestCase):
 
     def muster(self):
         spd = self.approved_spd()
-        result = execute(self.paa, "create_muster", {"spd_id": spd.pk, "year": self.day.year, "month": self.day.month})
+        result = execute(self.paa, "create_muster", {"spd_id": spd.pk, "year": self.day.year, "month": self.day.month,
+                                                     "working_days": 1})
         return PwpMuster.objects.get(pk=result["id"])
 
     def attendance(self, muster, **overrides):

@@ -1,0 +1,151 @@
+"""Muster rolls recorded day by day: in order, every household on a completed day, limits per member."""
+import datetime
+from types import SimpleNamespace
+from uuid import uuid4
+
+import graphene
+from django.core.exceptions import ValidationError
+from django.test import TestCase, override_settings
+from individual.models import Group, GroupIndividual, Individual
+
+from public_works_programs.schema import Mutation, Query
+from public_works_programs.tests import test_pwp_workflow as base
+from public_works_programs.workflow import execute
+from public_works_programs.workflow_models import (PwpDailyAttendance, PwpHousehold, PwpMuster, PwpMusterDay,
+                                                   PwpParticipant, PwpParticipantList, PwpSpd)
+
+
+@override_settings(ROW_SECURITY=False)
+class MusterDayTest(TestCase):
+    setUpTestData = base.PwpWorkflowTest.__dict__["setUpTestData"]
+    setUp = base.PwpWorkflowTest.setUp
+    register = base.PwpWorkflowTest.register
+
+    def prepare(self, working_days=3):
+        """Two programme households, both on an approved list: the fixture head, and a second household's member;
+        the fixture household also lists a son."""
+        self.register()
+        self.son = self.person("Son", self.group, "SON")
+        other = Group(code="PWP-TEST-HH2", location=self.location, json_ext={"pmt_score_household": 14})
+        other.save(user=self.paa)
+        self.neighbour = self.person("Neighbour", other, "HEAD")
+        other.refresh_from_db()
+        other.json_ext = {**(other.json_ext or {}), "pmt_score_household": 14}
+        other.save(user=self.paa)
+        execute(self.paa, "register_households", {"programme_id": self.programme.pk, "household_ids": [str(other.pk)]})
+        result = execute(self.paa, "capture_spd", {"programme_id": self.programme.pk, "client_reference": str(uuid4()),
+            "location_id": self.location.pk, "name": "Road repair", "sector": "Roads", "budget": "1",
+            "start_date": self.programme.start_date, "end_date": self.programme.end_date})
+        execute(self.paa, "paa_spd", {"id": result["id"], "decision": "APPROVED"})
+        execute(self.tmu, "tmu_spd", {"id": result["id"], "decision": "APPROVED"})
+        self.spd = PwpSpd.objects.get(pk=result["id"])
+        self.first = PwpHousehold.objects.get(household=self.group)
+        self.second = PwpHousehold.objects.get(household=other)
+        participant_list = PwpParticipantList.objects.create(created_by=self.paa, spd=self.spd, status="APPROVED")
+        for enrollment, person in ((self.first, self.worker), (self.first, self.son), (self.second, self.neighbour)):
+            PwpParticipant.objects.create(created_by=self.paa, participant_list=participant_list,
+                                          enrollment=enrollment, individual=person)
+        created = execute(self.paa, "create_muster", {"spd_id": self.spd.pk, "year": self.day.year,
+                                                      "month": self.day.month, "working_days": working_days})
+        self.muster = PwpMuster.objects.get(pk=created["id"])
+        return self.muster
+
+    def person(self, name, group, role):
+        person = Individual(first_name=name, last_name="Member", dob=datetime.date(1990, 5, 5), location=self.location,
+                            json_ext={})
+        person.save(user=self.paa)
+        GroupIndividual(group=group, individual=person, role=role).save(user=self.paa)
+        return person
+
+    def date(self, back):
+        return self.day - datetime.timedelta(days=back)
+
+    def save(self, number, work_date, entries, complete=True):
+        return execute(self.paa, "save_attendance", {"id": self.muster.pk, "day_number": number, "work_date": work_date,
+                                                     "entries": entries, "complete": complete})
+
+    def present(self, enrollment, person, remarks=""):
+        return {"enrollment_id": str(enrollment.pk), "present": True, "worker_id": str(person.pk), "remarks": remarks}
+
+    def absent(self, enrollment):
+        return {"enrollment_id": str(enrollment.pk), "present": False}
+
+    def everyone(self):
+        return [self.present(self.first, self.worker), self.present(self.second, self.neighbour)]
+
+    def test_days_are_recorded_in_order_and_completed_with_every_household(self):
+        self.prepare()
+        with self.assertRaisesMessage(ValidationError, "Complete Day 1 first"):
+            self.save(2, self.date(2), self.everyone())
+        self.save(1, self.date(3), [self.present(self.first, self.worker, "Late")], complete=False)
+        self.assertEqual(self.muster.days.get().status, PwpMusterDay.CAPTURED)
+        with self.assertRaisesMessage(ValidationError, "1 not recorded yet"):
+            self.save(1, self.date(3), [self.present(self.first, self.worker)])
+        self.save(1, self.date(3), [self.present(self.first, self.worker, "Late"), self.absent(self.second)])
+        self.assertEqual(PwpDailyAttendance.objects.get(present=True).remarks, "Late")
+        with self.assertRaisesMessage(ValidationError, "already Day 1"):
+            self.save(2, self.date(3), self.everyone())
+        self.save(2, self.date(2), self.everyone())
+        with self.assertRaisesMessage(ValidationError, "must stay completed"):
+            self.save(1, self.date(3), self.everyone(), complete=False)
+
+    def test_moving_a_day_to_another_date_moves_its_attendance(self):
+        self.prepare()
+        self.save(1, self.date(3), self.everyone())
+        self.save(1, self.date(4), self.everyone())
+        self.assertEqual(set(self.muster.attendance.values_list("work_date", flat=True)), {self.date(4)})
+
+    def test_submitting_needs_every_working_day_completed(self):
+        self.prepare(working_days=2)
+        self.save(1, self.date(3), self.everyone())
+        with self.assertRaisesMessage(ValidationError, "Complete all 2 working days"):
+            execute(self.paa, "submit_muster", {"id": self.muster.pk})
+        self.save(2, self.date(2), self.everyone())
+        execute(self.paa, "submit_muster", {"id": self.muster.pk})
+        self.assertEqual(PwpMuster.objects.get(pk=self.muster.pk).status, "PAA_REVIEW")
+        with self.assertRaisesMessage(ValidationError, "locked"):
+            self.save(2, self.date(2), self.everyone())
+
+    def test_working_day_limits_count_per_member(self):
+        self.prepare()
+        PwpMuster.objects.filter(pk=self.muster.pk).update(maximum_monthly_days=1)
+        self.muster.refresh_from_db()
+        self.save(1, self.date(3), self.everyone())
+        with self.assertRaisesMessage(ValidationError, "monthly limit of 1"):
+            self.save(2, self.date(2), self.everyone())
+        # the same household sends the son instead
+        self.save(2, self.date(2), [self.present(self.first, self.son), self.absent(self.second)])
+
+    def test_working_days_are_chosen_within_the_month(self):
+        self.register()
+        spd = self.listed_spd()
+        with self.assertRaisesMessage(ValidationError, "Choose between 1 and"):
+            execute(self.paa, "create_muster", {"spd_id": spd.pk, "year": self.day.year, "month": self.day.month,
+                                                "working_days": 40})
+
+    def listed_spd(self):
+        result = execute(self.paa, "capture_spd", {"programme_id": self.programme.pk, "client_reference": str(uuid4()),
+            "location_id": self.location.pk, "name": "Site", "sector": "Roads", "budget": "1",
+            "start_date": self.programme.start_date, "end_date": self.programme.end_date})
+        execute(self.paa, "paa_spd", {"id": result["id"], "decision": "APPROVED"})
+        execute(self.tmu, "tmu_spd", {"id": result["id"], "decision": "APPROVED"})
+        spd = PwpSpd.objects.get(pk=result["id"])
+        PwpParticipantList.objects.create(created_by=self.paa, spd=spd, status="APPROVED")
+        return spd
+
+    def test_muster_query_shows_listed_members_days_and_limits(self):
+        self.prepare()
+        self.save(1, self.date(3), [self.present(self.first, self.son), self.absent(self.second)])
+        response = graphene.Schema(query=Query, mutation=Mutation).execute(
+            'query($id: UUID!) { pwpMuster(musterId: $id) }', variable_values={"id": str(self.muster.pk)},
+            context_value=SimpleNamespace(user=self.paa))
+        self.assertIsNone(response.errors, response.errors)
+        data = response.data["pwpMuster"]
+        first = next(household for household in data["households"] if household["code"] == self.group.code)
+        self.assertEqual({member["first_name"]: member["days_total"] for member in first["members"]},
+                         {"PWP": 0, "Son": 1})
+        self.assertEqual([day["status"] for day in data["days"]], ["COMPLETED", None, None])
+        self.assertEqual(data["days"][0]["present"], 1)
+        self.assertEqual(data["suggested_date"], str(self.date(2)))
+        self.assertEqual(data["present_days"], 1)
+        self.assertEqual(data["amount"], "3000.00")
