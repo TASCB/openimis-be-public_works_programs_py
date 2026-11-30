@@ -10,7 +10,7 @@ class Migration(migrations.Migration):
 
     dependencies = [
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
-        ('payroll', '0023_region_payrolls'),
+        ('payroll', '0022_alter_csvreconciliationupload_user_created_and_more'),
         ('location', '0019_alter_location_code'),
         ('public_works_programs', '0019_hub_menu_order'),
     ]
