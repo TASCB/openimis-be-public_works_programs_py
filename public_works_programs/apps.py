@@ -57,6 +57,8 @@ DEFAULT_CONFIG = {
     "gql_pwp_completion_perms": ["215020"],
     # Completion certificates (FR 3.1.26): issued, printed and cancelled by TMU
     "gql_pwp_certificate_perms": ["215025"],
+    # CS-PW reports and their Excel export (RPT-01 to RPT-11): by default whoever may search PWP records
+    "gql_pwp_report_perms": ["215001"],
     # Photo checkpoints: a baseline before work, then one every `photo_interval_days` over `photo_period_days`
     "photo_interval_days": 10,
     "photo_period_days": 60,
@@ -107,6 +109,7 @@ class PublicWorksProgramsConfig(AppConfig):
     gql_pwp_progress_perms = None
     gql_pwp_completion_perms = None
     gql_pwp_certificate_perms = None
+    gql_pwp_report_perms = None
     photo_interval_days = None
     photo_period_days = None
     photo_max_bytes = None

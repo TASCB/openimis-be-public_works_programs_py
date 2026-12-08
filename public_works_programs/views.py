@@ -26,3 +26,74 @@ def spd_photo(request, photo_id):
     response["Content-Disposition"] = f'inline; filename="{photo.pk}.{photo.file_path.rsplit(".", 1)[-1]}"'
     response["Cache-Control"] = "private, max-age=3600"
     return response
+
+
+REPORT_FILTERS = ("programme_id", "location_id", "sector_id", "year", "month", "outcome", "spd_id")
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def report_xlsx(request, code):
+    """A report as an Excel workbook: the rows, then the totals, and the summary on a second sheet."""
+    import io
+    from decimal import Decimal, InvalidOperation
+    from django.core.exceptions import ValidationError
+    from django.http import HttpResponse, JsonResponse
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    from openpyxl.utils import get_column_letter
+    from . import reports
+
+    user = request.user
+    if not user.has_perms(Config.gql_pwp_report_perms or []):
+        raise Http404()
+    filters = {key: request.GET.get(key) for key in REPORT_FILTERS if request.GET.get(key)}
+    try:
+        report = reports.run(user, code, filters)
+    except ValidationError as error:
+        return JsonResponse({"error": " ".join(error.messages)}, status=400)
+
+    def value(column, raw):
+        if raw in (None, ""):
+            return None
+        if column["type"] in ("number", "money"):
+            try:
+                number = Decimal(str(raw))
+                return int(number) if column["type"] == "number" and number == number.to_integral() else float(number)
+            except (InvalidOperation, ValueError):
+                return raw
+        return raw
+
+    def sheet(ws, title, columns, rows, totals=None):
+        ws.append([title])
+        ws["A1"].font = Font(bold=True, size=13)
+        ws.append([f"{report['srs']} · " + ", ".join(f"{k}={v}" for k, v in report["filters"].items())])
+        ws.append([])
+        ws.append([c["label"] for c in columns])
+        for cell in ws[4]:
+            cell.font = Font(bold=True)
+        for row in rows:
+            ws.append([value(c, row.get(c["key"])) for c in columns])
+        if totals:
+            ws.append([])
+            for key, total in totals.items():
+                ws.append([key.replace("_", " ").capitalize(), total if not isinstance(total, str) else
+                           value({"type": "money"}, total)])
+        for index, column in enumerate(columns, start=1):
+            ws.column_dimensions[get_column_letter(index)].width = 14 if column["type"] != "text" else 24
+        ws.freeze_panes = "A5"
+
+    book = Workbook()
+    sheet(book.active, report["title"], report["columns"], report["rows"], report["totals"])
+    book.active.title = code[:31]
+    if report.get("summary"):
+        summary = report["summary"]
+        sheet(book.create_sheet(summary["title"][:31]), f"{report['title']}: {summary['title']}", summary["columns"],
+              summary["rows"])
+    buffer = io.BytesIO()
+    book.save(buffer)
+    name = f"pwp-{code.lower()}" + (f"-{filters['year']}-{int(filters['month']):02d}" if filters.get("month") else "")
+    response = HttpResponse(buffer.getvalue(),
+                            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    response["Content-Disposition"] = f'attachment; filename="{name}.xlsx"'
+    return response

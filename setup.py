@@ -27,6 +27,7 @@ setup(
         'openimis-be-individual',
         'openimis-be-social_protection',
         'openimis-be-payroll',
+        'openpyxl',
     ],
     classifiers=[
         'Environment :: Web Environment',

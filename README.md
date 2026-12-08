@@ -137,3 +137,33 @@ Queries: `pwpCmc`, `pwpCmcs`, `pwpLsps`, `pwpLsp`, `pwpStaffRates`, `pwpMyLsp`; 
     certificates to issue.
 - Migration `0025_progress_completion` sets subprojects that already have muster rolls to IN_PROGRESS and seeds the
   completion flow.
+
+## Reports (CS-PW SRS RPT-01 to RPT-11, FR 3.1.3, 3.1.15, 3.1.16)
+
+`reports.py` builds every report. Each one returns columns, rows, totals and an optional summary. You can read it in
+two ways:
+
+- `pwpReports` lists the reports and `pwpReport(code, filters)` returns one.
+- `GET /api/public_works_programs/reports/<code>/xlsx/?year=&month=&...` gives the same report as an Excel workbook.
+
+Both need `gql_pwp_report_perms`, which defaults to the PWP search right 215001. Filters are `programme_id`,
+`location_id` (any level), `sector_id`, `year` and `month`, `outcome` (RPT-10) and `spd_id` (RPT-05). Rows are limited
+to the user's area.
+
+| Code | Report | SRS |
+|------|--------|-----|
+| ENROLLED | Enrolled participants with their targeting, approved CMC members and assigned LSPs. Filter on a village for the village list. | RPT-01, FR 3.1.3 |
+| SUBPROJECTS | Subprojects, with a summary by sector | RPT-02 |
+| MUSTER_SUMMARY | Muster rolls of a month by PAA and status, plus running subprojects with no roll | RPT-03 |
+| MUSTER_DETAIL | Every muster roll of a month | RPT-04 |
+| PROGRESS | Latest progress, outputs, photos and checkpoints per subproject | RPT-05 |
+| GENDER | Beneficiaries who worked, and their person-days, by sex and PAA | RPT-06 |
+| PAYMENT_SCHEDULE | One line per payee: location, person-days, rate, amount payable | RPT-07 |
+| PAA_PAYMENTS | Payable amounts per PAA. Printed for one PAA, it is the PAA payment summary. | RPT-08, FR 3.1.15 |
+| VILLAGE_PAYMENTS | Payable amounts per village | RPT-09 |
+| MONTHLY_PAYMENTS | The month's regional payrolls and their status | FR 3.1.16 |
+| COMPLETION | Completed, not completed and still running subprojects by sector | RPT-10 |
+| CERTIFICATES | Completion certificates by PAA | RPT-11 |
+
+Payment reports count the approved muster rolls of the month, at each roll's own rates. Households are paid through
+their primary recipient, or their head when there is none, as the payroll does.
