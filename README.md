@@ -94,3 +94,46 @@ Queries: `pwpCmc`, `pwpCmcs`, `pwpLsps`, `pwpLsp`, `pwpStaffRates`, `pwpMyLsp`; 
 |-------|---------|-----|
 | `gql_pwp_cmc_lsp_manage_perms` | `215018` | Register CMCs and LSPs, assign LSPs |
 | `gql_pwp_lsp_capture_perms` | `215014` | An LSP account records attendance on its assigned subprojects only |
+
+## Subproject progress, completion and certificates (CS-PW SRS FR 3.1.6, 3.1.22–3.1.27)
+
+`progress.py` holds the actions; they run through `executePwp` like the rest of the workflow.
+
+- **Sector data sheets.** `PwpSector.data_sheet_fields` lists a sector's data sheet fields: `key`, `label`, `type`
+  (text, number or date), `required`, `unit`, and `output` for the planned outputs that progress is reported
+  against. The list goes through the sector maker-checker (`propose_sector` with `data_sheet_fields`). A subproject's
+  `details` are checked against it on `capture_spd` and `update_spd`.
+- **Photos** (`upload_photo`, `remove_photo`, right 215019). A photo is a base64 JPEG, PNG or WebP of at most
+  `photo_max_bytes`, with optional GPS. Kinds:
+  - BASELINE, taken before work. `submit_muster` refuses a roll without one while `baseline_photo_required` is on.
+  - PROGRESS, at checkpoints every `photo_interval_days` over `photo_period_days` from the first worked day.
+  - COMPLETION.
+
+  Files go to the default storage under `pwp/spd/<id>/`. They are served at `GET /api/public_works_programs/photos/<id>/`
+  to users with a progress, completion, certificate or PWP search right in the subproject's area.
+- **Progress updates** (`save_progress`, `submit_progress`, right 215019). There is one per subproject and month. It
+  records the outputs achieved against the planned ones and a progress percentage, which cannot fall below an earlier
+  month's. Person-days and amounts paid to date come from approved and paid muster rolls.
+- **Completion report** (`save_completion`, `submit_completion`, right 215020; `paa_completion`, `tmu_completion`
+  and `review_completion` on the `PWP_COMPLETION_APPROVAL` flow).
+  - COMPLETED needs the CMC sign-off, a completion photo and every output achieved.
+  - NOT_COMPLETED needs the reason.
+  - Every muster roll must be approved first.
+
+  Once approved, `PwpSpd.implementation_status` becomes COMPLETED or NOT_COMPLETED and `completed_on` is set. No more
+  muster rolls or photos are taken after that. The status runs NOT_STARTED, then IN_PROGRESS from the first muster
+  roll, then COMPLETION_SUBMITTED while the report is in review (derived, not stored), then COMPLETED or NOT_COMPLETED.
+- **Certificates** (`issue_certificate`, `print_certificate`, `cancel_certificate`, right 215025).
+  - A certificate needs an approved COMPLETED report.
+  - Numbers are `CSPW/<PAA code>/<year>/<0001>`, a sequence per PAA and year.
+  - One certificate is active per subproject. A cancelled one keeps its number and needs a reason.
+  - Each print is counted. `pwpCertificate(certificateId)` returns what the printed certificate shows.
+- **Queries.**
+  - `pwpSpd` adds `progress` (photos, checkpoints, progress updates, to-date totals, completion report with its
+    review, certificate), `implementation_status` and `sector_fields`.
+  - `pwpSpds` filters on `implementation` (or `status`), using NOT_STARTED, IN_PROGRESS, COMPLETION_SUBMITTED,
+    COMPLETED or NOT_COMPLETED.
+  - `pwpHub` counts completion reviews, subprojects at work without a baseline photo, returned completion reports and
+    certificates to issue.
+- Migration `0025_progress_completion` sets subprojects that already have muster rolls to IN_PROGRESS and seeds the
+  completion flow.

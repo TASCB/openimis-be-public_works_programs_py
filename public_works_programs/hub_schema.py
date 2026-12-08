@@ -22,7 +22,9 @@ class PwpHubQuery(graphene.ObjectType):
         rights = {name: user.has_perms(getattr(Config, key)) for name, key in {
             "capture": "gql_pwp_capture_perms", "paa": "gql_pwp_paa_approve_perms", "tmu": "gql_pwp_tmu_approve_perms",
             "payroll": "gql_pwp_payroll_perms", "settings": "gql_pwp_settings_manage_perms",
-            "sectors": "gql_pwp_sector_approve_perms", "locations": "gql_pwp_location_approve_perms"}.items()}
+            "sectors": "gql_pwp_sector_approve_perms", "locations": "gql_pwp_location_approve_perms",
+            "progress": "gql_pwp_progress_perms", "completion": "gql_pwp_completion_perms",
+            "certificate": "gql_pwp_certificate_perms"}.items()}
         spds = scoped(PwpSpd.objects.filter(programme__is_active=True), user)
         lists = PwpParticipantList.objects.filter(spd__in=spds)
         musters = scoped(PwpMuster.objects.filter(spd__programme__is_active=True), user, "spd__location")
@@ -50,6 +52,8 @@ class PwpHubQuery(graphene.ObjectType):
             {"page": "musterRolls", "filter": "IN_REVIEW"})
         add("review_changes", mine.get("change", 0), "Participant exits and replacements awaiting your review",
             {"page": "subprojects", "filter": "CHANGE_REVIEW"})
+        add("review_completions", mine.get("completion", 0), "Completion reports awaiting your review",
+            {"page": "subprojects", "filter": "COMPLETION_SUBMITTED"})
         add("returned_spds", by_spd.get("RETURNED", 0), "Subprojects returned for correction",
             {"page": "subprojects", "filter": "RETURNED"}, rights["capture"])
         add("register", to_register, "Approved subprojects waiting for participants",
@@ -60,6 +64,15 @@ class PwpHubQuery(graphene.ObjectType):
             {"page": "musterRolls", "filter": "DRAFT"}, rights["capture"])
         add("payroll", awaiting_payroll, "Approved muster rolls waiting for their region's payroll",
             {"page": "payrolls"}, rights["payroll"])
+        add("baseline", approved.filter(implementation_status="IN_PROGRESS").exclude(
+            photos__kind="BASELINE", photos__is_deleted=False).count(), "Subprojects at work without a baseline photo",
+            {"page": "subprojects", "filter": "IN_PROGRESS"}, rights["progress"])
+        add("returned_completions", approved.filter(completion_report__status="RETURNED").count(),
+            "Completion reports returned for correction", {"page": "subprojects", "filter": "IN_PROGRESS"},
+            rights["completion"])
+        add("certificates", approved.filter(implementation_status="COMPLETED").exclude(
+            certificates__is_cancelled=False).count(), "Completed subprojects waiting for their certificate",
+            {"page": "subprojects", "filter": "COMPLETED"}, rights["certificate"])
         if rights["settings"]:
             programmes = scoped(PwpProgramme.objects.filter(is_active=True), user)
             missing = programmes.exclude(pk__in=PwpWageSettings.objects.values("programme_id")).count() + \
@@ -83,6 +96,9 @@ class PwpHubQuery(graphene.ObjectType):
                 "participants": to_register,
                 "list_review": by_list.get("IN_REVIEW", 0),
                 "attendance": by_list.get("APPROVED", 0),
+                "in_progress": approved.filter(implementation_status="IN_PROGRESS").count(),
+                "completed": approved.filter(implementation_status="COMPLETED").count(),
+                "not_completed": approved.filter(implementation_status="NOT_COMPLETED").count(),
             },
             "muster_rolls": {
                 "total": sum(by_muster.values()), "recording": by_muster.get("DRAFT", 0),

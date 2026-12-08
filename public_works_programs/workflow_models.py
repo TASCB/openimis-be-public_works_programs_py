@@ -87,6 +87,9 @@ class PwpSector(PwpRecord):
     name = models.CharField(max_length=100, unique=True)
     description = models.TextField(blank=True)
     is_active = models.BooleanField(default=True)
+    # the sector's subproject data sheet (SRS FR 3.1.6): [{"key", "label", "type": text|number|date, "required",
+    # "unit", "output": true when progress is reported against it}]
+    data_sheet_fields = models.JSONField(default=list, blank=True)
 
     def __str__(self):
         return self.name
@@ -109,6 +112,10 @@ class PwpSpd(PwpRecord):
     approval_request = models.UUIDField(null=True, blank=True)
     paa_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
     tmu_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    # where the work is (SRS FR 3.1.22-3.1.27), apart from the approval `status`: NOT_STARTED until its first muster
+    # roll, IN_PROGRESS, COMPLETION_SUBMITTED while its completion report is reviewed, then COMPLETED or NOT_COMPLETED
+    implementation_status = models.CharField(max_length=24, default="NOT_STARTED")
+    completed_on = models.DateField(null=True, blank=True)
 
 
 class PwpMuster(PwpRecord):
@@ -272,6 +279,7 @@ class PwpSectorChange(PwpRecord):
     name = models.CharField(max_length=100)
     description = models.TextField(blank=True)
     is_active = models.BooleanField(default=True)
+    data_sheet_fields = models.JSONField(default=list, blank=True)
     # what the sector was when the change was proposed, so reviewers see what changes
     previous = models.JSONField(null=True, blank=True)
     note = models.TextField(blank=True)
@@ -402,3 +410,90 @@ class PwpStaffAttendance(PwpRecord):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["muster", "individual", "work_date"], name="pwp_unique_staff_work_day")]
+
+
+
+# --- Subproject progress and completion (SRS FR 3.1.6, 3.1.22-3.1.27) ---
+
+class PwpSpdPhoto(PwpRecord):
+    """A photograph of a subproject site: the baseline before work starts, a progress photo at a checkpoint (day 10,
+    20 ... of the work period), or a completion photo. Files are kept in the default storage; removing a photo hides
+    it and keeps the record."""
+    BASELINE, PROGRESS, COMPLETION = "BASELINE", "PROGRESS", "COMPLETION"
+    KINDS = (BASELINE, PROGRESS, COMPLETION)
+
+    spd = models.ForeignKey(PwpSpd, on_delete=models.PROTECT, related_name="photos")
+    kind = models.CharField(max_length=16)
+    checkpoint_day = models.PositiveSmallIntegerField(null=True, blank=True)
+    taken_on = models.DateField()
+    latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
+    longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
+    caption = models.CharField(max_length=500, blank=True)
+    file_path = models.CharField(max_length=500)
+    mime_type = models.CharField(max_length=50)
+    size = models.PositiveIntegerField(default=0)
+    is_deleted = models.BooleanField(default=False)
+
+
+class PwpProgressUpdate(PwpRecord):
+    """The subproject data sheet brought up to date after a payment (FR 3.1.23): progress on each planned output,
+    with person-days and amounts paid to date taken from the muster rolls and payrolls. Never changes the approved
+    data sheet itself."""
+    DRAFT, SUBMITTED = "DRAFT", "SUBMITTED"
+
+    spd = models.ForeignKey(PwpSpd, on_delete=models.PROTECT, related_name="progress_updates")
+    year = models.PositiveSmallIntegerField()
+    month = models.PositiveSmallIntegerField()
+    # [{"key", "label", "unit", "planned", "actual"}]
+    outputs = models.JSONField(default=list, blank=True)
+    progress_percent = models.DecimalField(max_digits=5, decimal_places=2)
+    person_days_to_date = models.PositiveIntegerField(default=0)
+    amount_paid_to_date = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    remarks = models.TextField(blank=True)
+    status = models.CharField(max_length=16, default=DRAFT)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["spd", "year", "month"], name="pwp_one_progress_update_per_month")]
+
+
+class PwpCompletionReport(PwpRecord):
+    """The PAA's report that a subproject's work has ended (FR 3.1.25), reviewed on the PWP_COMPLETION_APPROVAL flow.
+    Approved, it sets the subproject COMPLETED (or NOT_COMPLETED, with the reason)."""
+    DRAFT, IN_REVIEW, APPROVED, RETURNED = "DRAFT", "IN_REVIEW", "APPROVED", "RETURNED"
+    EDITABLE = (DRAFT, RETURNED)
+    COMPLETED, NOT_COMPLETED = "COMPLETED", "NOT_COMPLETED"
+
+    spd = models.OneToOneField(PwpSpd, on_delete=models.PROTECT, related_name="completion_report")
+    outcome = models.CharField(max_length=16, default=COMPLETED)
+    completion_date = models.DateField()
+    outputs = models.JSONField(default=list, blank=True)
+    total_person_days = models.PositiveIntegerField(default=0)
+    total_paid = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    cmc_signoff_by = models.CharField(max_length=255, blank=True)
+    cmc_signoff_on = models.DateField(null=True, blank=True)
+    not_completed_reason = models.TextField(blank=True)
+    remarks = models.TextField(blank=True)
+    status = models.CharField(max_length=24, default=DRAFT)
+    approval_request = models.UUIDField(null=True, blank=True)
+
+
+class PwpCertificate(PwpRecord):
+    """A completion certificate issued by TMU for a completed subproject (FR 3.1.26, RPT-11). One active
+    certificate per subproject; a cancelled one keeps its number and a new one gets the next."""
+    spd = models.ForeignKey(PwpSpd, on_delete=models.PROTECT, related_name="certificates")
+    number = models.CharField(max_length=64, unique=True)
+    issued_on = models.DateField()
+    paa = models.ForeignKey("location.Location", on_delete=models.PROTECT, related_name="+")
+    year = models.PositiveSmallIntegerField()
+    sequence = models.PositiveIntegerField()
+    prints = models.PositiveIntegerField(default=0)
+    is_cancelled = models.BooleanField(default=False)
+    cancelled_reason = models.TextField(blank=True)
+    cancelled_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["spd"], condition=models.Q(is_cancelled=False), name="pwp_one_active_certificate"),
+            models.UniqueConstraint(fields=["paa", "year", "sequence"], name="pwp_certificate_sequence"),
+        ]

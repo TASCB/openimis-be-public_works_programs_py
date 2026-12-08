@@ -51,6 +51,18 @@ DEFAULT_CONFIG = {
     "gql_pwp_cmc_lsp_manage_perms": ["215018"],
     # LSP accounts: record beneficiary attendance, only on the subprojects the LSP is assigned to
     "gql_pwp_lsp_capture_perms": ["215014"],
+    # Subproject progress (SRS FR 3.1.22-3.1.24): photos and data sheet updates (PSSNC, PSSNA, TMO)
+    "gql_pwp_progress_perms": ["215019"],
+    # Completion reports (FR 3.1.25): prepared by the PAA, reviewed on the PWP_COMPLETION_APPROVAL flow
+    "gql_pwp_completion_perms": ["215020"],
+    # Completion certificates (FR 3.1.26): issued, printed and cancelled by TMU
+    "gql_pwp_certificate_perms": ["215025"],
+    # Photo checkpoints: a baseline before work, then one every `photo_interval_days` over `photo_period_days`
+    "photo_interval_days": 10,
+    "photo_period_days": 60,
+    "photo_max_bytes": 10485760,
+    # a muster roll cannot be submitted before the subproject has a baseline photo
+    "baseline_photo_required": True,
     # Attendance can only be recorded against projects in one of these statuses
     "work_attendance_allowed_project_statuses": ["IN_PROGRESS"],
 }
@@ -92,6 +104,13 @@ class PublicWorksProgramsConfig(AppConfig):
     gql_pwp_location_approve_perms = None
     gql_pwp_cmc_lsp_manage_perms = None
     gql_pwp_lsp_capture_perms = None
+    gql_pwp_progress_perms = None
+    gql_pwp_completion_perms = None
+    gql_pwp_certificate_perms = None
+    photo_interval_days = None
+    photo_period_days = None
+    photo_max_bytes = None
+    baseline_photo_required = None
 
     def ready(self):
         from core.models import ModuleConfiguration

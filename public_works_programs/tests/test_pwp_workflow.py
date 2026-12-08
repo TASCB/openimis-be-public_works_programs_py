@@ -15,6 +15,7 @@ from public_works_programs.workflow import execute, pmt_eligible
 from public_works_programs.workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd,
     PwpMuster, PwpDailyAttendance, PwpParticipantList, PwpParticipant, PwpSector)
 from public_works_programs.schema import Query, Mutation
+from public_works_programs.apps import PublicWorksProgramsConfig
 
 
 @override_settings(ROW_SECURITY=False)
@@ -63,6 +64,10 @@ class PwpWorkflowTest(TestCase):
         self.permissions = patch.object(User, "has_perms", return_value=True)
         self.permissions.start()
         self.addCleanup(self.permissions.stop)
+        # the baseline photo rule has its own tests (test_progress); the other flows submit muster rolls without one
+        baseline = patch.object(PublicWorksProgramsConfig, "baseline_photo_required", False)
+        baseline.start()
+        self.addCleanup(baseline.stop)
 
     def register(self):
         execute(self.paa, "register_households", {"programme_id": self.programme.pk, "household_ids": [str(self.group.pk)]})

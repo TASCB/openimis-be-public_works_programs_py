@@ -178,4 +178,4 @@ class PaySheetMutation(UUIDModel, ObjectMutation):
 
 
 # Register the household-first workflow models with Django.
-from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster, PwpDailyAttendance, PwpWorkflowEvent, PwpCmc, PwpCmcMember, PwpLsp, PwpLspAssignment, PwpStaffRate, PwpStaffAttendance)  # noqa: F401,E501
+from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster, PwpDailyAttendance, PwpWorkflowEvent, PwpCmc, PwpCmcMember, PwpLsp, PwpLspAssignment, PwpStaffRate, PwpStaffAttendance, PwpSpdPhoto, PwpProgressUpdate, PwpCompletionReport, PwpCertificate)  # noqa: F401,E501

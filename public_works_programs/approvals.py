@@ -30,10 +30,11 @@ FLOWS = {
     "muster": ("PWP_MUSTER_APPROVAL", "Public Works — muster roll approval", "PwpMuster"),
     "change": ("PWP_PARTICIPANT_CHANGE_APPROVAL", "Public Works — participant exit or replacement", "PwpParticipantChange"),
     "cmc": ("PWP_CMC_APPROVAL", "Public Works — community management committee", "PwpCmc"),
+    "completion": ("PWP_COMPLETION_APPROVAL", "Public Works — subproject completion report", "PwpCompletionReport"),
 }
 DOMAIN_PREFIX = "public_works_programs."
 WHAT = {"spd": "subproject", "list": "participant list", "muster": "muster roll", "change": "change",
-        "cmc": "committee"}
+        "cmc": "committee", "completion": "completion report"}
 
 
 def kind_of(obj):
@@ -64,6 +65,8 @@ def _summary(obj):
         return {"what": "Muster roll", "name": f"{obj.spd.name} {obj.year}-{obj.month:02d}"}
     if kind == "cmc":
         return {"what": "Community management committee", "name": obj.name, "subproject": obj.spd.name}
+    if kind == "completion":
+        return {"what": "Subproject completion report", "name": obj.spd.name, "outcome": obj.outcome}
     person = obj.participant.individual
     return {"what": "Participant exit or replacement", "name": f"{person.first_name} {person.last_name}",
             "subproject": obj.participant_list.spd.name}
@@ -190,6 +193,15 @@ def sync(model, pk):
     if obj.status == "WITHDRAWN":
         return obj
     previous = obj.status
+    if target == "APPROVED" and kind_of(obj) == "completion":
+        from .progress import apply_completion
+        try:
+            apply_completion(obj)
+        except ValidationError as error:
+            obj.status = "RETURNED"
+            obj.save(update_fields=["status", "updated_at"])
+            _event(request, obj, previous, " ".join(error.messages))
+            return obj
     if target == "APPROVED" and kind_of(obj) == "change":
         from .workflow import apply_participant_change
         try:

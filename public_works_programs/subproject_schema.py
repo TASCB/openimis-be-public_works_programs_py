@@ -25,7 +25,9 @@ STATUSES = ("IN_REVIEW", "APPROVED", "RETURNED")
 def _permissions(user):
     return {name: user.has_perms(getattr(Config, key)) for name, key in {
         "capture": "gql_pwp_capture_perms", "paa": "gql_pwp_paa_approve_perms", "tmu": "gql_pwp_tmu_approve_perms",
-        "payroll": "gql_pwp_payroll_perms", "settings": "gql_pwp_settings_manage_perms"}.items()}
+        "payroll": "gql_pwp_payroll_perms", "settings": "gql_pwp_settings_manage_perms",
+        "progress": "gql_pwp_progress_perms", "completion": "gql_pwp_completion_perms",
+        "certificate": "gql_pwp_certificate_perms"}.items()}
 
 
 def _step(spd, participant_status, musters):
@@ -52,6 +54,8 @@ def _spd_row(spd):
         "participant_status": participant_status,
         "participants": getattr(spd, "participant_count", None),
         "musters": musters, "step": _step(spd, participant_status, musters),
+        "implementation_status": spd.implementation_status,
+        "completed_on": str(spd.completed_on) if spd.completed_on else None,
         "created_at": spd.created_at.isoformat(),
     }
 
@@ -69,7 +73,8 @@ def _event_row(event, names):
 
 
 def _sector_change(change, user):
-    proposed = {"code": change.code, "name": change.name, "description": change.description, "is_active": change.is_active}
+    proposed = {"code": change.code, "name": change.name, "description": change.description, "is_active": change.is_active,
+                "data_sheet_fields": change.data_sheet_fields or []}
     return {"id": str(change.pk), "sector_id": str(change.sector_id) if change.sector_id else None,
             "kind": "EDIT" if change.previous else "NEW", "proposed": proposed, "previous": change.previous,
             "note": change.note, "status": change.status, "own": change.created_by_id == user.pk,
@@ -98,7 +103,20 @@ def _change_row(change, user):
 class PwpSubprojectQuery(graphene.ObjectType):
     pwp_spds = GenericScalar(programme_id=graphene.UUID(), search=graphene.String(), status=graphene.String(),
                              sector_id=graphene.UUID(), first=graphene.Int(), offset=graphene.Int(),
-                             description="SPDs of the user's area, newest first, with their participant and muster counts.")
+                             implementation=graphene.String(),
+                             description="SPDs of the user's area, newest first, with their participant and muster counts. "
+                                         "`implementation`: NOT_STARTED, IN_PROGRESS, COMPLETION_SUBMITTED, COMPLETED or "
+                                         "NOT_COMPLETED.")
+    pwp_certificate = GenericScalar(certificate_id=graphene.UUID(required=True),
+                                    description="What a subproject completion certificate prints (RPT-11).")
+
+    def resolve_pwp_certificate(self, info, certificate_id):
+        from .progress import certificate_print
+        from .workflow_models import PwpCertificate
+        user = info.context.user
+        require(user, "gql_work_attendance_search_perms")
+        certificate = scoped(PwpCertificate.objects.all(), user, "spd__location").get(pk=certificate_id)
+        return dict(certificate_print(certificate), id=str(certificate.pk), prints=certificate.prints)
     pwp_spd = GenericScalar(spd_id=graphene.UUID(required=True))
     pwp_spd_candidates = GenericScalar(
         spd_id=graphene.UUID(required=True), search=graphene.String(), first=graphene.Int(), offset=graphene.Int(),
@@ -142,6 +160,7 @@ class PwpSubprojectQuery(graphene.ObjectType):
         review = user.has_perms(Config.gql_pwp_sector_approve_perms)
         result = {"sectors": [{"id": str(sector.pk), "code": sector.code, "name": sector.name,
                                "description": sector.description, "is_active": sector.is_active, "used": sector.used,
+                               "data_sheet_fields": sector.data_sheet_fields or [],
                                "updated_at": sector.updated_at.isoformat()} for sector in sectors],
                   "permissions": {"manage": manage, "review": review}}
         if include_inactive and (manage or review):
@@ -155,7 +174,7 @@ class PwpSubprojectQuery(graphene.ObjectType):
         return result
 
     def resolve_pwp_spds(self, info, programme_id=None, search=None, status=None, sector_id=None, first=None,
-                         offset=None):
+                         offset=None, implementation=None):
         user = info.context.user
         require(user, "gql_work_attendance_search_perms")
         first, offset = _page(first, offset)
@@ -178,6 +197,12 @@ class PwpSubprojectQuery(graphene.ObjectType):
             spds = spds.filter(participant_list__status=PwpParticipantList.APPROVED)
         elif status in STATUSES:
             spds = spds.filter(status=status)
+        if status in ("NOT_STARTED", "IN_PROGRESS", "COMPLETION_SUBMITTED", "COMPLETED", "NOT_COMPLETED"):
+            implementation = status
+        if implementation == "COMPLETION_SUBMITTED":
+            spds = spds.filter(completion_report__status="IN_REVIEW")
+        elif implementation in ("NOT_STARTED", "IN_PROGRESS", "COMPLETED", "NOT_COMPLETED"):
+            spds = spds.filter(status="APPROVED", implementation_status=implementation)
         total = spds.count()
         page = _with_counts(spds).order_by("-created_at", "pk")[offset:offset + first]
         programmes = scoped(PwpProgramme.objects.filter(is_active=True), user).order_by("name")
@@ -266,6 +291,18 @@ class PwpSubprojectQuery(graphene.ObjectType):
             names[UUID(staff["cmc"]["id"])] = "Committee"
             from .workflow_models import PwpCmc
             result["cmc_review"] = approvals.review(PwpCmc.objects.get(pk=staff["cmc"]["id"]), user)
+        from .progress import spd_progress
+        result["progress"] = spd_progress(spd, user)
+        result["implementation_status"] = result["progress"]["implementation_status"]
+        result["sector_fields"] = spd.sector.data_sheet_fields or []
+        if result["progress"]["completion"]:
+            names[UUID(result["progress"]["completion"]["id"])] = "Completion report"
+        for photo in spd.photos.all():
+            names[photo.pk] = f"{photo.kind.title()} photo"
+        for row in spd.progress_updates.all():
+            names[row.pk] = f"Progress {row.year}-{row.month:02d}"
+        for certificate in spd.certificates.all():
+            names[certificate.pk] = f"Certificate {certificate.number}"
         result["events"] = [_event_row(event, names) for event in PwpWorkflowEvent.objects.filter(
             object_id__in=list(names)).select_related("created_by").order_by("-created_at")[:200]]
         return result

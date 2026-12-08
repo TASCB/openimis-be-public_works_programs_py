@@ -465,7 +465,8 @@ def sector_for(data):
 
 
 def _sector_values(sector):
-    return {"code": sector.code, "name": sector.name, "description": sector.description, "is_active": sector.is_active}
+    return {"code": sector.code, "name": sector.name, "description": sector.description, "is_active": sector.is_active,
+            "data_sheet_fields": sector.data_sheet_fields or []}
 
 
 def _check_sector_names(code, name, sector_id=None, change_id=None):
@@ -490,7 +491,11 @@ def propose_sector(user, data):
         raise ValidationError("Keep the code to 32 characters and the name to 100.")
     values = {"code": code, "name": name, "description": str(data.get("description") or "").strip(),
               "is_active": bool(data.get("is_active", True))}
+    from .progress import clean_data_sheet_fields
+    values["data_sheet_fields"] = clean_data_sheet_fields(data.get("data_sheet_fields"))
     sector = None
+    if data.get("id") and "data_sheet_fields" not in data:
+        values["data_sheet_fields"] = PwpSector.objects.get(pk=data["id"]).data_sheet_fields or []
     if data.get("id"):
         sector = PwpSector.objects.select_for_update().get(pk=data["id"])
         if sector.changes.filter(status=PwpSectorChange.PENDING).exists():
@@ -522,8 +527,8 @@ def review_sector_change(user, data):
         _check_sector_names(change.code, change.name, change.sector_id, change.pk)
         sector = PwpSector.objects.select_for_update().get(pk=change.sector_id) if change.sector_id \
             else PwpSector(created_by=change.created_by)
-        sector.code, sector.name, sector.description, sector.is_active = (
-            change.code, change.name, change.description, change.is_active)
+        sector.code, sector.name, sector.description, sector.is_active, sector.data_sheet_fields = (
+            change.code, change.name, change.description, change.is_active, change.data_sheet_fields or [])
         sector.full_clean()
         sector.save()
         change.sector = sector
@@ -709,10 +714,13 @@ def execute(user, action, data):
         "review_sector_change": "gql_pwp_sector_approve_perms",
         "paa_participants": "gql_work_attendance_search_perms", "tmu_participants": "gql_work_attendance_search_perms",
     }
-    from . import cmc_lsp
+    from . import cmc_lsp, progress
     if action in cmc_lsp.ACTIONS:
         require(user, cmc_lsp.ACTIONS[action])
         return cmc_lsp.execute(user, action, data)
+    if action in progress.ACTIONS:
+        require(user, progress.ACTIONS[action])
+        return progress.execute(user, action, data)
     if action not in permissions:
         raise ValidationError("Unknown PWP action.")
     if action != "save_attendance":
@@ -922,9 +930,7 @@ def execute(user, action, data):
         if source not in ("WEB", "MOBILE") or not str(data.get("name", "")).strip():
             raise ValidationError("Name and valid capture source are required.")
         sector = sector_for(data)
-        details = data.get("details", {})
-        if not isinstance(details, dict):
-            raise ValidationError("SPD details must be an object.")
+        details = progress.check_details(sector, data.get("details", {}))
         obj = PwpSpd.objects.create(created_by=user, programme=programme, location=location,
             name=data["name"], sector=sector, description=data.get("description", ""),
             start_date=start, end_date=end, budget=number(data["budget"], "Budget"),
@@ -970,6 +976,7 @@ def execute(user, action, data):
                 obj.sector = sector_for(data)
             if not obj.name.strip() or not isinstance(obj.details, dict):
                 raise ValidationError("Name and valid details are required.")
+            progress.check_details(obj.sector, obj.details)
             if "budget" in data:
                 obj.budget = number(data["budget"], "Budget")
             start = date(data.get("start_date", obj.start_date))
@@ -1027,6 +1034,7 @@ def execute(user, action, data):
             raise ValidationError("PAA and TMU must approve SPDs before attendance can start.")
         if not PwpParticipantList.objects.filter(spd=spd, status=PwpParticipantList.APPROVED).exists():
             raise ValidationError("Approve the SPD's participant list before creating muster rolls.")
+        progress.require_open(spd)
         year, month = int(data["year"]), int(data["month"])
         if not 2020 <= year <= 2100 or not 1 <= month <= 12:
             raise ValidationError("Select a valid attendance month and year.")
@@ -1063,6 +1071,7 @@ def execute(user, action, data):
                       "maximum_monthly_days": limits.maximum_monthly_days, "maximum_total_days": limits.maximum_total_days})
         if not created:
             return {"id": str(obj.pk), "status": obj.status}
+        progress.mark_started(spd)
     else:
         if action == "save_attendance":
             muster = PwpMuster.objects.select_related("spd").get(pk=data["id"])
@@ -1089,6 +1098,7 @@ def execute(user, action, data):
             if completed < obj.maximum_days:
                 raise ValidationError(f"Complete all {obj.maximum_days} working days before submitting "
                                       f"({completed} completed so far).")
+            progress.require_baseline(obj)
             approvals.start_review(user, obj)
         obj.full_clean()
         obj.save()
