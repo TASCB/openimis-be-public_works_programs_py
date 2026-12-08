@@ -71,3 +71,26 @@ roles in the admin UI. IMIS administrators pass every check.
 ```bash
 python manage.py test public_works_programs --keepdb
 ```
+
+## Community Management Committees and Local Service Providers (CS-PW SRS FR 3.1.5, 3.1.9–3.1.13)
+
+`cmc_lsp.py` (actions) and `cmc_lsp_schema.py` (queries) add the subproject's committee and its local service
+providers to the household-first workflow:
+
+| Model | Purpose |
+|-------|---------|
+| `PwpCmc` / `PwpCmcMember` | One committee per approved subproject; chair, secretary and treasurer held once each. Reviewed on the `PWP_CMC_APPROVAL` flow. |
+| `PwpLsp` / `PwpLspAssignment` | LSPs registered per PAA (district), optionally linked to a user account, assigned to subprojects with dates. |
+| `PwpStaffRate` | Dated CMC and LSP daily rates per programme; a muster roll keeps the rates of its month (`cmc_daily_wage`, `lsp_daily_wage`). |
+| `PwpStaffAttendance` | CMC members' and LSPs' attendance per muster day, sent as `staff_entries` with `save_attendance`. A day completes only when every approved CMC member and assigned LSP is recorded. |
+
+Actions on `executePwp`: `save_cmc`, `submit_cmc`, `reopen_cmc`, `paa_cmc`, `tmu_cmc`, `review_cmc`, `save_lsp`,
+`deactivate_lsp`, `assign_lsp`, `end_lsp_assignment`, `save_staff_rate`, `delete_staff_rate`.
+Queries: `pwpCmc`, `pwpCmcs`, `pwpLsps`, `pwpLsp`, `pwpStaffRates`, `pwpMyLsp`; `pwpSpd` gains `cmc` and `lsps`,
+`pwpMuster` gains `staff`. The regional payroll pays CMC members and LSPs as their own lines (`json_ext.payee_type`
+`CMC` / `LSP`, households `BENEFICIARY`) and `PwpPayrollBatch.breakdown` totals each payee type.
+
+| Right | Default | Use |
+|-------|---------|-----|
+| `gql_pwp_cmc_lsp_manage_perms` | `215018` | Register CMCs and LSPs, assign LSPs |
+| `gql_pwp_lsp_capture_perms` | `215014` | An LSP account records attendance on its assigned subprojects only |

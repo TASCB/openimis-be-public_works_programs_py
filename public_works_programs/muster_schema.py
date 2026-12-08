@@ -283,6 +283,12 @@ class PwpMusterQuery(graphene.ObjectType):
                         "from_status": event.from_status, "to_status": event.to_status, "comment": event.comment,
                         "by": _user_name(event.created_by), "at": event.created_at.isoformat()} for event in events[:200]],
         }
+        from .cmc_lsp import lsp_of
+        from .cmc_lsp_schema import muster_staff
+        result["staff"] = muster_staff(muster)
+        lsp = lsp_of(user)
+        permissions["lsp_capture"] = bool(lsp and lsp.assignments.filter(spd_id=spd.pk).exists()
+                                          and user.has_perms(Config.gql_pwp_lsp_capture_perms))
         region = region_of(spd.location)
         result["region"] = {"id": region.pk, "name": region.name} if region else None
         if muster.payroll_id:

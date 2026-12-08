@@ -1,6 +1,7 @@
 """Read side of the subproject (SPD) pages: the list, one SPD with its steps, and the programme households it can
 take participants from."""
 import datetime
+from uuid import UUID
 
 import graphene
 from django.db.models import Count, Exists, OuterRef, Q
@@ -256,6 +257,12 @@ class PwpSubprojectQuery(graphene.ObjectType):
             names[participant_list.pk] = "Participant list"
         for muster in spd.musters.all():
             names[muster.pk] = f"Muster roll {muster.year}-{muster.month:02d}"
+        from .cmc_lsp_schema import staff_for_spd, _permissions as staff_permissions
+        staff = staff_for_spd(spd)
+        result.update(staff)
+        result["permissions"].update({f"staff_{key}": value for key, value in staff_permissions(user).items()})
+        if staff["cmc"]:
+            names[UUID(staff["cmc"]["id"])] = "Committee"
         result["events"] = [_event_row(event, names) for event in PwpWorkflowEvent.objects.filter(
             object_id__in=list(names)).select_related("created_by").order_by("-created_at")[:200]]
         return result

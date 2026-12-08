@@ -47,6 +47,10 @@ DEFAULT_CONFIG = {
     # Programme operating locations, maker-checker: one user proposes, another approves or returns
     "gql_pwp_location_submit_perms": ["215007"],
     "gql_pwp_location_approve_perms": ["215008"],
+    # CMCs and LSPs: registering them and their attendance (PAA data entry clerk)
+    "gql_pwp_cmc_lsp_manage_perms": ["215018"],
+    # LSP accounts: record beneficiary attendance, only on the subprojects the LSP is assigned to
+    "gql_pwp_lsp_capture_perms": ["215014"],
     # Attendance can only be recorded against projects in one of these statuses
     "work_attendance_allowed_project_statuses": ["IN_PROGRESS"],
 }
@@ -86,6 +90,8 @@ class PublicWorksProgramsConfig(AppConfig):
     gql_pwp_sector_approve_perms = None
     gql_pwp_location_submit_perms = None
     gql_pwp_location_approve_perms = None
+    gql_pwp_cmc_lsp_manage_perms = None
+    gql_pwp_lsp_capture_perms = None
 
     def ready(self):
         from core.models import ModuleConfiguration

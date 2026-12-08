@@ -17,7 +17,7 @@ from . import approvals
 from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster,
                               PwpDailyAttendance, PwpWorkflowEvent, PwpLocationChange, PwpParticipantList,
                               PwpParticipant, PwpSector, PwpSectorChange, PwpMusterDay, PwpPayrollBatch,
-                              PwpParticipantChange, PwpWageRate, PwpProgrammeMonth)
+                              PwpParticipantChange, PwpWageRate, PwpProgrammeMonth, PwpStaffAttendance)
 
 
 MAX_REGISTERED_HOUSEHOLDS = 75_000
@@ -636,13 +636,24 @@ def save_day(user, muster, data):
     if complete and set(listed) - seen:
         raise ValidationError(f"Record every household before completing Day {day_number}: "
                               f"{len(set(listed) - seen)} not recorded yet.")
+    from . import cmc_lsp
+    staff_rows = cmc_lsp.save_staff_day(user, muster, work_date, data.get("staff_entries") or [], complete)
     day = muster.days.filter(day_number=day_number).first()
     if day and day.work_date != work_date:
         muster.attendance.filter(work_date=day.work_date).delete()
+        muster.staff_attendance.filter(work_date=day.work_date).delete()
     muster.attendance.filter(work_date=work_date).delete()
+    muster.staff_attendance.filter(work_date=work_date).delete()
     PwpDailyAttendance.objects.bulk_create(rows)
+    PwpStaffAttendance.objects.bulk_create(staff_rows)
     if day is None:
         day = PwpMusterDay(created_by=user, muster=muster, day_number=day_number)
+    if data.get("lsp_id"):
+        from .workflow_models import PwpLspAssignment
+        assignment = PwpLspAssignment.objects.filter(lsp_id=data["lsp_id"], spd_id=spd.pk).select_related("lsp").first()
+        if assignment is None:
+            raise ValidationError("That LSP is not assigned to this subproject.")
+        day.lsp = assignment.lsp
     day.work_date = work_date
     day.status = PwpMusterDay.COMPLETED if complete else PwpMusterDay.CAPTURED
     day.completed_at = timezone.now() if complete else None
@@ -698,9 +709,17 @@ def execute(user, action, data):
         "review_sector_change": "gql_pwp_sector_approve_perms",
         "paa_participants": "gql_work_attendance_search_perms", "tmu_participants": "gql_work_attendance_search_perms",
     }
+    from . import cmc_lsp
+    if action in cmc_lsp.ACTIONS:
+        require(user, cmc_lsp.ACTIONS[action])
+        return cmc_lsp.execute(user, action, data)
     if action not in permissions:
         raise ValidationError("Unknown PWP action.")
-    require(user, permissions[action])
+    if action != "save_attendance":
+        # attendance: clerks (capture right) or the LSPs of the subproject, checked once the muster roll is known
+        require(user, permissions[action])
+    elif not (user and user.is_authenticated):
+        raise PermissionDenied("You do not have permission for this PWP operation.")
     if action == "submit_programme_locations":
         from social_protection.models import BenefitPlan
         plan = BenefitPlan.objects.get(pk=data["benefit_plan_id"], is_deleted=False)
@@ -1039,10 +1058,17 @@ def execute(user, action, data):
             days = chosen
         obj, created = PwpMuster.objects.get_or_create(spd=spd, year=year, month=month,
             defaults={"created_by": user, "maximum_days": days, "daily_wage": wage, "programme_month": programme_month,
+                      "cmc_daily_wage": cmc_lsp.staff_rate_for(spd.programme_id, "CMC", year, month),
+                      "lsp_daily_wage": cmc_lsp.staff_rate_for(spd.programme_id, "LSP", year, month),
                       "maximum_monthly_days": limits.maximum_monthly_days, "maximum_total_days": limits.maximum_total_days})
         if not created:
             return {"id": str(obj.pk), "status": obj.status}
     else:
+        if action == "save_attendance":
+            muster = PwpMuster.objects.select_related("spd").get(pk=data["id"])
+            lsp = cmc_lsp.require_attendance_capture(user, muster)
+            if lsp is not None:
+                data = dict(data, lsp_id=str(lsp.pk))
         obj = scoped(PwpMuster.objects.select_for_update(), user, "spd__location").get(pk=data["id"])
         # Serialize attendance across all worksites in a programme for day/cap checks.
         programme_for(user, obj.spd.programme_id, lock=True)
@@ -1119,7 +1145,9 @@ def generate_region_payroll(user, data):
         entry = totals.setdefault(row["enrollment_id"], {"days": 0, "amount": Decimal(0)})
         entry["days"] += row["days"]
         entry["amount"] += row["days"] * row["muster__daily_wage"]
-    if not totals:
+    from . import cmc_lsp
+    staff = cmc_lsp.staff_payments(musters)
+    if not totals and not staff:
         raise ValidationError(f"The {label} muster rolls have no present days to pay.")
 
     plan = PaymentPlan.objects.filter(pk=data.get("payment_plan_id"), is_deleted=False,
@@ -1131,6 +1159,7 @@ def generate_region_payroll(user, data):
     if cycle is None:
         raise ValidationError("Choose an active payment cycle.")
     dates = list(PwpDailyAttendance.objects.filter(muster__in=musters, present=True).values_list("work_date", flat=True))
+    dates += list(PwpStaffAttendance.objects.filter(muster__in=musters, present=True).values_list("work_date", flat=True))
     if not cycle.start_date <= min(dates) <= max(dates) <= cycle.end_date:
         raise ValidationError("The payment cycle must cover every paid work date of the month.")
     method = data.get("payment_method")
@@ -1154,22 +1183,38 @@ def generate_region_payroll(user, data):
         benefit = BenefitConsumption(individual_id=recipient.individual_id, code=f"PWP-{payroll.pk}-{enrollment.pk}",
                                      date_due=due, amount=total["amount"], type="PWP",
                                      json_ext={"pwp_household_id": str(enrollment.pk), "days_worked": total["days"],
+                                               "payee_type": "BENEFICIARY",
                                                "pwp_muster_ids": [str(muster.pk) for muster in musters],
                                                "region": region.name, "period": f"{year}-{month:02d}"})
         benefit.save(user=user)
         PayrollBenefitConsumption(payroll=payroll, benefit=benefit).save(user=user)
+    breakdown = {"BENEFICIARY": {"payees": len(totals), "days": sum(total["days"] for total in totals.values()),
+                                 "amount": str(sum((total["amount"] for total in totals.values()), Decimal(0)))}}
+    # CMC members and LSPs are paid as themselves, at the muster rolls' CMC / LSP daily rates (SRS FR 3.1.13)
+    for (kind, individual_id), total in sorted(staff.items(), key=lambda item: (item[0][0], str(item[0][1]))):
+        benefit = BenefitConsumption(individual_id=individual_id, code=f"PWP-{payroll.pk}-{kind}-{individual_id}"[:255],
+                                     date_due=due, amount=total["amount"], type="PWP",
+                                     json_ext={"payee_type": kind, "days_worked": total["days"],
+                                               "pwp_muster_ids": total["musters"], "region": region.name,
+                                               "period": f"{year}-{month:02d}"})
+        benefit.save(user=user)
+        PayrollBenefitConsumption(payroll=payroll, benefit=benefit).save(user=user)
+        entry = breakdown.setdefault(kind, {"payees": 0, "days": 0, "amount": "0"})
+        entry["payees"] += 1
+        entry["days"] += total["days"]
+        entry["amount"] = str(Decimal(entry["amount"]) + total["amount"])
     PayrollService(user).create_accept_payroll_task(payroll.pk, {})
     PwpMuster.objects.filter(pk__in=[muster.pk for muster in musters]).update(payroll=payroll)
     batch = PwpPayrollBatch.objects.create(
         created_by=user, programme=programme, region=region, year=year, month=month, payroll=payroll,
         households=len(totals), present_days=sum(total["days"] for total in totals.values()),
-        amount=sum(total["amount"] for total in totals.values()))
+        amount=sum((Decimal(entry["amount"]) for entry in breakdown.values()), Decimal(0)), breakdown=breakdown)
     comment = f"{payroll.name}: {batch.households} households, {batch.present_days} days, TZS {batch.amount}"
     event(user, batch, "generate_payroll", comment=comment)
     for muster in musters:
         event(user, muster, "generate_payroll", muster.status, comment)
     return {"id": str(batch.pk), "payroll_id": str(payroll.pk), "households": batch.households,
-            "present_days": batch.present_days, "amount": str(batch.amount)}
+            "present_days": batch.present_days, "amount": str(batch.amount), "breakdown": breakdown}
 
 
 OPEN_CHANGE = (PwpParticipantChange.IN_REVIEW,)

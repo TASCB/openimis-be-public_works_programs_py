@@ -127,6 +127,9 @@ class PwpMuster(PwpRecord):
     tmu_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
     # the payroll of its programme, region and month (several muster rolls share it)
     payroll = models.ForeignKey("payroll.Payroll", null=True, blank=True, on_delete=models.PROTECT, related_name="pwp_musters")
+    # CMC member and LSP daily rates in force for the muster's month (empty when the programme has none)
+    cmc_daily_wage = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True)
+    lsp_daily_wage = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["spd", "year", "month"], name="pwp_unique_spd_month")]
@@ -200,6 +203,8 @@ class PwpMusterDay(PwpRecord):
     day_number = models.PositiveSmallIntegerField()
     work_date = models.DateField()
     status = models.CharField(max_length=16, default=CAPTURED)
+    # the LSP who recorded the day (themselves, or a clerk on their behalf)
+    lsp = models.ForeignKey("PwpLsp", null=True, blank=True, on_delete=models.PROTECT, related_name="+")
     completed_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
@@ -291,7 +296,109 @@ class PwpPayrollBatch(PwpRecord):
     households = models.PositiveIntegerField(default=0)
     present_days = models.PositiveIntegerField(default=0)
     amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    # {payee type: {"payees", "days", "amount"}} for BENEFICIARY, CMC and LSP lines
+    breakdown = models.JSONField(default=dict, blank=True)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["programme", "region", "year", "month"],
                                                name="pwp_one_payroll_per_region_month")]
+
+
+# --- Community Management Committees and Local Service Providers (SRS FR 3.1.5, 3.1.9-3.1.13) ---
+
+class PwpCmc(PwpRecord):
+    """The Community Management Committee of one subproject. Drafted by a data entry clerk and approved through the
+    CMC review flow; only an approved committee's members are recorded on muster rolls and paid."""
+    DRAFT, IN_REVIEW, APPROVED, RETURNED = "DRAFT", "IN_REVIEW", "APPROVED", "RETURNED"
+    EDITABLE = (DRAFT, RETURNED)
+
+    spd = models.OneToOneField(PwpSpd, on_delete=models.PROTECT, related_name="cmc")
+    name = models.CharField(max_length=255)
+    formed_on = models.DateField(null=True, blank=True)
+    status = models.CharField(max_length=24, default=DRAFT)
+    approval_request = models.UUIDField(null=True, blank=True)
+
+
+class PwpCmcMember(PwpRecord):
+    """A person sitting on a CMC. Chair, secretary and treasurer are held by one active member each."""
+    CHAIR, SECRETARY, TREASURER, MEMBER = "CHAIR", "SECRETARY", "TREASURER", "MEMBER"
+    POSITIONS = (CHAIR, SECRETARY, TREASURER, MEMBER)
+    SINGLE = (CHAIR, SECRETARY, TREASURER)
+
+    cmc = models.ForeignKey(PwpCmc, on_delete=models.CASCADE, related_name="members")
+    individual = models.ForeignKey("individual.Individual", on_delete=models.PROTECT, related_name="+")
+    position = models.CharField(max_length=16, default=MEMBER)
+    phone = models.CharField(max_length=32, blank=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["cmc", "individual"], name="pwp_unique_cmc_member"),
+            models.UniqueConstraint(fields=["cmc", "position"], condition=models.Q(
+                is_active=True, position__in=("CHAIR", "SECRETARY", "TREASURER")), name="pwp_one_cmc_officer_per_position"),
+        ]
+
+
+class PwpLsp(PwpRecord):
+    """A Local Service Provider registered for a PAA. Linked to a user account, the LSP records attendance on the
+    subprojects they are assigned to."""
+    individual = models.ForeignKey("individual.Individual", on_delete=models.PROTECT, related_name="+")
+    location = models.ForeignKey("location.Location", on_delete=models.PROTECT, related_name="+")
+    nin = models.CharField(max_length=32, blank=True)
+    phone = models.CharField(max_length=32)
+    skill = models.CharField(max_length=255, blank=True)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["individual"], condition=models.Q(is_active=True), name="pwp_one_active_lsp_per_person"),
+            models.UniqueConstraint(fields=["nin"], condition=models.Q(is_active=True) & ~models.Q(nin=""), name="pwp_unique_active_lsp_nin"),
+            models.UniqueConstraint(fields=["phone"], condition=models.Q(is_active=True), name="pwp_unique_active_lsp_phone"),
+            models.UniqueConstraint(fields=["user"], condition=models.Q(is_active=True, user__isnull=False), name="pwp_one_active_lsp_per_user"),
+        ]
+
+
+class PwpLspAssignment(PwpRecord):
+    """An LSP serving a subproject from `start_date` until `end_date` (open-ended when empty)."""
+    lsp = models.ForeignKey(PwpLsp, on_delete=models.PROTECT, related_name="assignments")
+    spd = models.ForeignKey(PwpSpd, on_delete=models.PROTECT, related_name="lsp_assignments")
+    start_date = models.DateField()
+    end_date = models.DateField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["lsp", "spd"], name="pwp_unique_lsp_assignment")]
+
+    def active_on(self, day):
+        return self.start_date <= day and (self.end_date is None or day <= self.end_date)
+
+
+class PwpStaffRate(PwpRecord):
+    """A programme's daily rate for CMC members or LSPs from a month on; a muster roll keeps the rate of its month."""
+    CMC, LSP = "CMC", "LSP"
+    KINDS = (CMC, LSP)
+
+    programme = models.ForeignKey(PwpProgramme, on_delete=models.PROTECT, related_name="staff_rates")
+    kind = models.CharField(max_length=8)
+    effective_from = models.DateField()
+    daily_rate = models.DecimalField(max_digits=18, decimal_places=2)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["programme", "kind", "effective_from"], name="pwp_one_staff_rate_per_month")]
+
+
+class PwpStaffAttendance(PwpRecord):
+    """A CMC member's or LSP's attendance on one working day of a muster roll."""
+    CMC, LSP = "CMC", "LSP"
+
+    muster = models.ForeignKey(PwpMuster, on_delete=models.PROTECT, related_name="staff_attendance")
+    kind = models.CharField(max_length=8)
+    cmc_member = models.ForeignKey(PwpCmcMember, null=True, blank=True, on_delete=models.PROTECT, related_name="attendance")
+    lsp = models.ForeignKey(PwpLsp, null=True, blank=True, on_delete=models.PROTECT, related_name="attendance")
+    individual = models.ForeignKey("individual.Individual", on_delete=models.PROTECT, related_name="+")
+    work_date = models.DateField()
+    present = models.BooleanField(default=False)
+    remarks = models.CharField(max_length=1000, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["muster", "individual", "work_date"], name="pwp_unique_staff_work_day")]

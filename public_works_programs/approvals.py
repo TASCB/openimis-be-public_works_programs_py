@@ -29,9 +29,11 @@ FLOWS = {
     "list": ("PWP_PARTICIPANT_LIST_APPROVAL", "Public Works — participant list approval", "PwpParticipantList"),
     "muster": ("PWP_MUSTER_APPROVAL", "Public Works — muster roll approval", "PwpMuster"),
     "change": ("PWP_PARTICIPANT_CHANGE_APPROVAL", "Public Works — participant exit or replacement", "PwpParticipantChange"),
+    "cmc": ("PWP_CMC_APPROVAL", "Public Works — community management committee", "PwpCmc"),
 }
 DOMAIN_PREFIX = "public_works_programs."
-WHAT = {"spd": "subproject", "list": "participant list", "muster": "muster roll", "change": "change"}
+WHAT = {"spd": "subproject", "list": "participant list", "muster": "muster roll", "change": "change",
+        "cmc": "committee"}
 
 
 def kind_of(obj):
@@ -60,6 +62,8 @@ def _summary(obj):
         return {"what": "Participant list", "name": obj.spd.name}
     if kind == "muster":
         return {"what": "Muster roll", "name": f"{obj.spd.name} {obj.year}-{obj.month:02d}"}
+    if kind == "cmc":
+        return {"what": "Community management committee", "name": obj.name, "subproject": obj.spd.name}
     person = obj.participant.individual
     return {"what": "Participant exit or replacement", "name": f"{person.first_name} {person.last_name}",
             "subproject": obj.participant_list.spd.name}
