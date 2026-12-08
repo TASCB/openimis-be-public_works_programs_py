@@ -187,6 +187,12 @@ class PwpMusterQuery(graphene.ObjectType):
             months.setdefault(month.programme_id, []).append({
                 "id": str(month.pk), "number": month.number, "period": f"{month.year}-{month.month:02d}",
                 "is_active": month.is_active, "muster_rolls": month.used})
+        from .workflow_models import PwpStaffRate
+        staff_rates = {}
+        for rate in PwpStaffRate.objects.filter(programme__in=programmes).order_by("kind", "-effective_from"):
+            staff_rates.setdefault(rate.programme_id, []).append({
+                "id": str(rate.pk), "kind": rate.kind, "effective_from": str(rate.effective_from)[:7],
+                "daily_rate": str(rate.daily_rate), "started": rate.effective_from <= today()})
         day = today()
         rows = []
         for programme in programmes[:500]:
@@ -200,6 +206,7 @@ class PwpMusterQuery(graphene.ObjectType):
                 "wage": wage, "wage_rates": rates.get(programme.pk, []),
                 "working_days": _setting(limits.get(programme.pk), ["maximum_monthly_days", "maximum_total_days"]),
                 "months": months.get(programme.pk, []),
+                "staff_rates": staff_rates.get(programme.pk, []),
             })
         return {"programmes": rows}
 

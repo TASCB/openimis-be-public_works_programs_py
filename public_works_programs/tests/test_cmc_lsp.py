@@ -78,6 +78,8 @@ class CmcLspTest(TestCase):
         self.assertEqual(listed["cmcs"][0]["member_count"], 2)
         spd = Query().resolve_pwp_spd(info, spd_id=self.spd.pk)
         self.assertEqual(spd["cmc"]["name"], "Road CMC")
+        self.assertEqual(spd["cmc_review"]["status"], "APPROVED")
+        self.assertIn("staff_manage", spd["permissions"])
 
     def test_committee_needs_an_approved_subproject_and_a_chair(self):
         self.prepare()
@@ -159,6 +161,10 @@ class CmcLspTest(TestCase):
                                               "effective_from": self.day.strftime("%Y-%m"), "daily_rate": "5000"})
         self.prepare(working_days=1)
         self.assertEqual(self.muster.cmc_daily_wage, Decimal("2000"))
+        info = SimpleNamespace(context=SimpleNamespace(user=self.paa))
+        settings = Query().resolve_pwp_programme_settings(info)["programmes"]
+        self.assertEqual(sorted(r["kind"] for r in next(p for p in settings if p["id"] == str(self.programme.pk))["staff_rates"]),
+                         ["CMC", "LSP"])
         cmc = self.committee()
         lsp = self.provider()
         people = [m.individual for m in cmc.members.all()] + [lsp.individual]

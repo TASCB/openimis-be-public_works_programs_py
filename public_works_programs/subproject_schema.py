@@ -261,8 +261,11 @@ class PwpSubprojectQuery(graphene.ObjectType):
         staff = staff_for_spd(spd)
         result.update(staff)
         result["permissions"].update({f"staff_{key}": value for key, value in staff_permissions(user).items()})
+        result["cmc_review"] = None
         if staff["cmc"]:
             names[UUID(staff["cmc"]["id"])] = "Committee"
+            from .workflow_models import PwpCmc
+            result["cmc_review"] = approvals.review(PwpCmc.objects.get(pk=staff["cmc"]["id"]), user)
         result["events"] = [_event_row(event, names) for event in PwpWorkflowEvent.objects.filter(
             object_id__in=list(names)).select_related("created_by").order_by("-created_at")[:200]]
         return result
