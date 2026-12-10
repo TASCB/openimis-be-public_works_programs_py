@@ -90,6 +90,9 @@ class PwpSector(PwpRecord):
     # the sector's subproject data sheet (SRS FR 3.1.6): [{"key", "label", "type": text|number|date, "required",
     # "unit", "output": true when progress is reported against it}]
     data_sheet_fields = models.JSONField(default=list, blank=True)
+    # extra data: "assets", the assets a subproject of this sector may plan or create (classroom, culvert...), which
+    # its data sheet's Assets step offers
+    json_ext = models.JSONField(default=dict, blank=True)
 
     def __str__(self):
         return self.name
@@ -107,6 +110,9 @@ class PwpSpd(PwpRecord):
     capture_source = models.CharField(max_length=10, choices=[("WEB", "Web"), ("MOBILE", "Mobile")])
     client_reference = models.UUIDField(unique=True, default=uuid.uuid4)
     details = models.JSONField(default=dict, blank=True)
+    # extra data, kept by spd_sheet.py and spd_attachments.py: the subproject data sheet (SPDS) "financial_year"
+    # ("2026/27") and "sheet" sections, and its supporting documents ("attachments")
+    json_ext = models.JSONField(default=dict, blank=True)
     status = models.CharField(max_length=24, default="IN_REVIEW")
     # the open (or last) request on the approval engine; the flow decides who signs (see approvals.py)
     approval_request = models.UUIDField(null=True, blank=True)
@@ -280,6 +286,7 @@ class PwpSectorChange(PwpRecord):
     description = models.TextField(blank=True)
     is_active = models.BooleanField(default=True)
     data_sheet_fields = models.JSONField(default=list, blank=True)
+    json_ext = models.JSONField(default=dict, blank=True)
     # what the sector was when the change was proposed, so reviewers see what changes
     previous = models.JSONField(null=True, blank=True)
     note = models.TextField(blank=True)

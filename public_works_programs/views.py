@@ -28,6 +28,29 @@ def spd_photo(request, photo_id):
     return response
 
 
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def spd_attachment(request, spd_id, attachment_id):
+    """A supporting document of a subproject data sheet, for whoever may see the subproject."""
+    from django.core.files.storage import default_storage
+    from . import spd_attachments
+    from .workflow import scoped
+    from .workflow_models import PwpSpd
+    user = request.user
+    if not user.has_perms(Config.gql_work_attendance_search_perms or []):
+        raise Http404()
+    spd = scoped(PwpSpd.objects.all(), user).filter(pk=spd_id).first()
+    row = spd_attachments.find(spd, attachment_id) if spd else None
+    if row is None or not default_storage.exists(row["file_path"]):
+        raise Http404()
+    response = FileResponse(default_storage.open(row["file_path"], "rb"), content_type=row["mime_type"],
+                            as_attachment=row["mime_type"] not in ("image/jpeg", "image/png", "application/pdf"),
+                            filename=row["file_name"])
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Cache-Control"] = "private, max-age=3600"
+    return response
+
+
 REPORT_FILTERS = ("programme_id", "location_id", "sector_id", "year", "month", "outcome", "spd_id")
 
 

@@ -11,8 +11,8 @@ from individual.models import Group
 from location.models import Location
 
 from .apps import PublicWorksProgramsConfig as Config
-from . import approvals
-from .workflow import (OPEN_CHANGE, WORKING_AGE, age_on, busy_elsewhere, household_stand_ins, location_label,
+from . import approvals, spd_attachments, spd_sheet
+from .workflow import (OPEN_CHANGE, WORKING_AGE, age_on, busy_elsewhere, household_stand_ins, lineage, location_label,
                        operating_locations, programme_for, require, scoped, spd_households, under, with_disability_flag,
                        years_before)
 from .workflow_models import (PwpParticipant, PwpParticipantChange, PwpParticipantList, PwpProgramme, PwpSector, PwpSectorChange, PwpSpd,
@@ -41,6 +41,11 @@ def _step(spd, participant_status, musters):
     return 4
 
 
+def _path(location):
+    """The location and its ancestors, region first: [{"id", "name", "type"}, ...]."""
+    return [{"id": loc.pk, "name": loc.name, "type": loc.type} for loc in reversed(lineage(location))]
+
+
 def _spd_row(spd):
     participant_list = getattr(spd, "participant_list", None) if hasattr(spd, "participant_list") else None
     participant_status = participant_list.status if participant_list else None
@@ -51,6 +56,7 @@ def _spd_row(spd):
         "programme": {"id": str(spd.programme_id), "code": spd.programme.code, "name": spd.programme.name},
         "location_id": spd.location_id, "location": location_label(spd.location), "place": _place(spd.location),
         "start_date": str(spd.start_date), "end_date": str(spd.end_date), "budget": str(spd.budget),
+        "financial_year": spd_sheet.financial_year(spd),
         "participant_status": participant_status,
         "participants": getattr(spd, "participant_count", None),
         "musters": musters, "step": _step(spd, participant_status, musters),
@@ -74,9 +80,12 @@ def _event_row(event, names):
 
 def _sector_change(change, user):
     proposed = {"code": change.code, "name": change.name, "description": change.description, "is_active": change.is_active,
-                "data_sheet_fields": change.data_sheet_fields or []}
+                "data_sheet_fields": change.data_sheet_fields or [],
+                "assets": spd_sheet.sector_assets(change)}
     return {"id": str(change.pk), "sector_id": str(change.sector_id) if change.sector_id else None,
-            "kind": "EDIT" if change.previous else "NEW", "proposed": proposed, "previous": change.previous,
+            "kind": "EDIT" if change.previous else "NEW", "proposed": proposed,
+            # a change proposed before sectors had assets: the sector had none then
+            "previous": {"assets": [], **change.previous} if change.previous else None,
             "note": change.note, "status": change.status, "own": change.created_by_id == user.pk,
             "submitted_by": _user_name(change.created_by), "submitted_at": change.created_at.isoformat(),
             "reviewed_by": _user_name(change.reviewed_by) if change.reviewed_by_id else None,
@@ -161,6 +170,7 @@ class PwpSubprojectQuery(graphene.ObjectType):
         result = {"sectors": [{"id": str(sector.pk), "code": sector.code, "name": sector.name,
                                "description": sector.description, "is_active": sector.is_active, "used": sector.used,
                                "data_sheet_fields": sector.data_sheet_fields or [],
+                               "assets": spd_sheet.sector_assets(sector),
                                "updated_at": sector.updated_at.isoformat()} for sector in sectors],
                   "permissions": {"manage": manage, "review": review}}
         if include_inactive and (manage or review):
@@ -216,7 +226,8 @@ class PwpSubprojectQuery(graphene.ObjectType):
         require(user, "gql_work_attendance_search_perms")
         spd = _with_counts(scoped(PwpSpd.objects.all(), user)).get(pk=spd_id)
         result = _spd_row(spd)
-        result.update(description=spd.description, details=spd.details, capture_source=spd.capture_source,
+        result.update(description=spd.description, details=spd.details, sheet=spd_sheet.sheet_of(spd),
+                      attachments=spd_attachments.listing(spd), capture_source=spd.capture_source,
                       submitted_by=_user_name(spd.created_by),
                       review=approvals.review(spd, user),
                       permissions=_permissions(user), own=spd.created_by_id == user.pk)
@@ -357,7 +368,7 @@ class PwpSubprojectQuery(graphene.ObjectType):
         programme = programme_for(user, programme_id)
         paas = [paa.pk for paa in operating_locations(programme)]
         if not paas:
-            return {"locations": [], "paas": []}
+            return {"locations": [], "paas": [], "financial_years": []}
         held = set(programme.households.filter(
             household__is_deleted=False, beneficiary__status="ACTIVE").values_list("household__location_id", flat=True))
         villages = scoped(Location.objects.filter(validity_to__isnull=True, pk__in=held), user, "pk").filter(
@@ -367,11 +378,12 @@ class PwpSubprojectQuery(graphene.ObjectType):
         locations = {}
         for village in villages:
             locations[village.pk] = {"id": village.pk, "type": village.type, "label": location_label(village),
-                                     "households": counts.get(village.pk, 0)}
+                                     "path": _path(village), "households": counts.get(village.pk, 0)}
             ward = village.parent
             if ward is not None and ward.type == "W":
                 entry = locations.setdefault(ward.pk, {"id": ward.pk, "type": "W", "label": location_label(ward),
-                                                       "households": 0})
+                                                       "path": _path(ward), "households": 0})
                 entry["households"] += counts.get(village.pk, 0)
         return {"locations": sorted(locations.values(), key=lambda loc: loc["label"]),
-                "paas": [location_label(paa) for paa in operating_locations(programme)]}
+                "paas": [location_label(paa) for paa in operating_locations(programme)],
+                "financial_years": spd_sheet.financial_years(programme.start_date, programme.end_date)}

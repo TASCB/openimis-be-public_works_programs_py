@@ -13,7 +13,7 @@ from django.utils import timezone
 from individual.models import Group, GroupIndividual
 from location.models import Location, LocationManager
 from .apps import PublicWorksProgramsConfig as Config
-from . import approvals
+from . import approvals, spd_sheet
 from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster,
                               PwpDailyAttendance, PwpWorkflowEvent, PwpLocationChange, PwpParticipantList,
                               PwpParticipant, PwpSector, PwpSectorChange, PwpMusterDay, PwpPayrollBatch,
@@ -54,6 +54,14 @@ def number(value, label, minimum=0):
         return result
     except (ValueError, InvalidOperation):
         raise ValidationError(f"{label} must be a valid number of at least {minimum}.")
+
+
+def spd_budget(data, sheet):
+    """A subproject's budget: the total contribution of its data sheet when the sheet has a cost breakdown, else the
+    budget given."""
+    if "contributions" in sheet:
+        return Decimal(sheet["contributions"]["total"])
+    return number(data.get("budget"), "Budget")
 
 
 def date(value):
@@ -466,7 +474,7 @@ def sector_for(data):
 
 def _sector_values(sector):
     return {"code": sector.code, "name": sector.name, "description": sector.description, "is_active": sector.is_active,
-            "data_sheet_fields": sector.data_sheet_fields or []}
+            "data_sheet_fields": sector.data_sheet_fields or [], "assets": spd_sheet.sector_assets(sector)}
 
 
 def _check_sector_names(code, name, sector_id=None, change_id=None):
@@ -494,8 +502,12 @@ def propose_sector(user, data):
     from .progress import clean_data_sheet_fields
     values["data_sheet_fields"] = clean_data_sheet_fields(data.get("data_sheet_fields"))
     sector = None
+    assets = spd_sheet.clean_sector_assets(data.get("assets"))
     if data.get("id") and "data_sheet_fields" not in data:
         values["data_sheet_fields"] = PwpSector.objects.get(pk=data["id"]).data_sheet_fields or []
+    if data.get("id") and "assets" not in data:
+        assets = spd_sheet.sector_assets(PwpSector.objects.get(pk=data["id"]))
+    values["assets"] = assets
     if data.get("id"):
         sector = PwpSector.objects.select_for_update().get(pk=data["id"])
         if sector.changes.filter(status=PwpSectorChange.PENDING).exists():
@@ -505,8 +517,10 @@ def propose_sector(user, data):
     elif not values["is_active"]:
         raise ValidationError("A new sector starts active.")
     _check_sector_names(code, name, sector.pk if sector else None)
+    fields = {key: value for key, value in values.items() if key != "assets"}
     change = PwpSectorChange.objects.create(created_by=user, sector=sector, note=str(data.get("note") or "").strip(),
-                                            previous=_sector_values(sector) if sector else None, **values)
+                                            previous=_sector_values(sector) if sector else None,
+                                            json_ext={"assets": values["assets"]}, **fields)
     event(user, change, "propose_sector", comment=change.note)
     return {"id": str(change.pk), "status": change.status}
 
@@ -529,6 +543,7 @@ def review_sector_change(user, data):
             else PwpSector(created_by=change.created_by)
         sector.code, sector.name, sector.description, sector.is_active, sector.data_sheet_fields = (
             change.code, change.name, change.description, change.is_active, change.data_sheet_fields or [])
+        sector.json_ext = {**(sector.json_ext or {}), "assets": spd_sheet.sector_assets(change)}
         sector.full_clean()
         sector.save()
         change.sector = sector
@@ -714,7 +729,10 @@ def execute(user, action, data):
         "review_sector_change": "gql_pwp_sector_approve_perms",
         "paa_participants": "gql_work_attendance_search_perms", "tmu_participants": "gql_work_attendance_search_perms",
     }
-    from . import cmc_lsp, progress
+    from . import cmc_lsp, progress, spd_attachments
+    if action in spd_attachments.ACTIONS:
+        require(user, spd_attachments.ACTIONS[action])
+        return spd_attachments.execute(user, action, data)
     if action in cmc_lsp.ACTIONS:
         require(user, cmc_lsp.ACTIONS[action])
         return cmc_lsp.execute(user, action, data)
@@ -931,10 +949,15 @@ def execute(user, action, data):
             raise ValidationError("Name and valid capture source are required.")
         sector = sector_for(data)
         details = progress.check_details(sector, data.get("details", {}))
+        sheet = spd_sheet.clean_sheet(data.get("sheet"), sector=sector)
+        # the year it is planned in; a capture without one (the mobile app) takes the year its work starts in
+        year = spd_sheet.clean_financial_year(data["financial_year"], programme) if data.get("financial_year") \
+            else spd_sheet.financial_year_of(start)
+        json_ext = {"financial_year": year, "sheet": sheet}
         obj = PwpSpd.objects.create(created_by=user, programme=programme, location=location,
             name=data["name"], sector=sector, description=data.get("description", ""),
-            start_date=start, end_date=end, budget=number(data["budget"], "Budget"),
-            capture_source=source, client_reference=reference, details=details)
+            start_date=start, end_date=end, budget=spd_budget(data, sheet),
+            capture_source=source, client_reference=reference, details=details, json_ext=json_ext)
         approvals.start_review(user, obj)
         obj.save(update_fields=["status", "approval_request", "updated_at"])
     elif action.endswith("_spd"):
@@ -977,8 +1000,14 @@ def execute(user, action, data):
             if not obj.name.strip() or not isinstance(obj.details, dict):
                 raise ValidationError("Name and valid details are required.")
             progress.check_details(obj.sector, obj.details)
-            if "budget" in data:
-                obj.budget = number(data["budget"], "Budget")
+            obj.json_ext = dict(obj.json_ext or {})
+            if data.get("financial_year"):
+                obj.json_ext["financial_year"] = spd_sheet.clean_financial_year(data["financial_year"], obj.programme)
+            if data.get("sheet") not in (None, ""):
+                obj.json_ext["sheet"] = spd_sheet.clean_sheet(data["sheet"], spd_sheet.sheet_of(obj), sector=obj.sector)
+            if "budget" in data or "contributions" in (data.get("sheet") or {}):
+                obj.budget = spd_budget(data, spd_sheet.sheet_of(obj) if "contributions" in (data.get("sheet") or {})
+                                        else {})
             start = date(data.get("start_date", obj.start_date))
             end = date(data.get("end_date", obj.end_date))
             if not obj.programme.start_date <= start <= end <= obj.programme.end_date:
