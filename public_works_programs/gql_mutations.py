@@ -14,7 +14,9 @@ from public_works_programs.models import (
 from public_works_programs.pay_sheets import PaySheetService
 from public_works_programs.services import ActivityTypeService, ProjectActivityService, WorkAttendanceService
 from location.models import Location
-from social_protection.models import Activity
+from social_protection.apps import SocialProtectionConfig
+from social_protection.models import Activity, Project
+from public_works_programs import project_implementation
 
 
 class WorkAttendanceStatusEnum(graphene.Enum):
@@ -457,3 +459,42 @@ class DeletePaySheetMutation(_PaySheetStep, BaseMutation):
 
     class Input(OpenIMISMutation.Input):
         id = graphene.UUID(required=True)
+
+
+# --- Project implementation and disbursement (kept in Project.json_ext) ---
+
+class SetProjectImplementationMutation(BaseMutation):
+    """Saves a project's implementation and disbursement dates and amount into its json_ext. Anyone who may update
+    projects can do it; so can the person who created the project, so the create form can save them right after."""
+    _mutation_class = "SetProjectImplementationMutation"
+    _mutation_module = MODULE_NAME
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        if isinstance(user, AnonymousUser) or not user.id:
+            raise ValidationError("mutation.authentication_required")
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        _pop_client_mutation_fields(data)
+        project = Project.objects.filter(id=data.pop("id"), is_deleted=False).first()
+        if not project:
+            return {"success": False, "message": "Project not found."}
+        may_update = user.has_perms(SocialProtectionConfig.gql_project_update_perms)
+        is_creator = user.has_perms(SocialProtectionConfig.gql_project_create_perms) and \
+            project.user_created_id == user.id
+        if not (may_update or is_creator):
+            raise ValidationError("mutation.authentication_required")
+        with transaction.atomic():
+            project_implementation.save(project, data, user)
+        return None
+
+    class Input(OpenIMISMutation.Input):
+        id = graphene.UUID(required=True)
+        implementation_start_date = graphene.Date(required=False)
+        date_reviewed_by_set = graphene.Date(required=False)
+        disbursement_type = graphene.String(required=False)
+        disbursement_date_received = graphene.Date(required=False)
+        disbursement_amount = graphene.Decimal(required=False)
+        completion_date = graphene.Date(required=False)
+        inauguration_date = graphene.Date(required=False)

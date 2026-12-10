@@ -7,6 +7,7 @@ from core.schema import OrderedDjangoFilterConnectionField
 from core.services import wait_for_mutation
 from public_works_programs.apps import PublicWorksProgramsConfig
 from public_works_programs.gql_mutations import (
+    SetProjectImplementationMutation,
     CreateActivityTypeMutation,
     UpdateActivityTypeMutation,
     DeleteActivityTypeMutation,
@@ -137,3 +138,4 @@ class Mutation(graphene.ObjectType):
     reject_pay_sheet = RejectPaySheetMutation.Field()
     mark_pay_sheet_paid = MarkPaySheetPaidMutation.Field()
     delete_pay_sheet = DeletePaySheetMutation.Field()
+    set_project_implementation = SetProjectImplementationMutation.Field()
