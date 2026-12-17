@@ -12,7 +12,8 @@ from location.models import Location
 from .apps import PublicWorksProgramsConfig as Config
 from .workflow import (LINEAGE, LOCATION_TYPES, MAX_REGISTERED_HOUSEHOLDS, WORKING_AGE, RegistrationArea, age_on,
                        assigned_locations, execute, household_cutoff, location_label, pmt_eligible, programme_for,
-                       registration_paas, require, scoped, today, under, with_disability_flag, with_eligible_member)
+                       registration_paas, require, scoped, today, under, with_disability_flag, with_eligible_member,
+                       SELF_TARGETING_BELOW, enrolled_by_village, locations_under, low_coverage_villages, pct_enrolled)
 from .workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd, PwpMuster,
                               PwpWorkflowEvent, PwpLocationChange, PwpParticipant)
 
@@ -115,7 +116,7 @@ class PwpWorkflowQuery(graphene.ObjectType):
         if remaining and result["permissions"]["capture"] and not area.reason:
             offset = max(0, offset or 0)
             candidates = area.households(Group.objects.filter(is_deleted=False)).exclude(
-                pk__in=registered.values("household_id"))
+                pk__in=registered.values("household_id")).exclude(pk__in=pct_enrolled())
             candidates = with_eligible_member(candidates)
             if search:
                 candidates = candidates.filter(code__icontains=search)
@@ -270,8 +271,17 @@ class PwpRegistrationQuery(graphene.ObjectType):
         programme_id=graphene.UUID(required=True), paa_ids=graphene.List(graphene.Int), search=graphene.String(),
         first=graphene.Int(), offset=graphene.Int(),
         description="Registry households that meet the programme's criteria and are not registered yet: in the chosen "
-                    "PAAs, PMT score strictly above the programme cut-off, and at least one member aged 18-65 without a "
-                    "recorded disability.")
+                    "PAAs, not enrolled in PCT, PMT score strictly above the programme cut-off, and at least one member "
+                    "aged 18-65 without a recorded disability.")
+    pwp_self_targeting_villages = GenericScalar(
+        programme_id=graphene.UUID(), benefit_plan_id=graphene.UUID(),
+        description="SRS FR 3.1.2: the villages (mitaa, shehia) of the user's registration area where the programme has "
+                    "fewer than 10 enrolled households, so households may be self-targeted there, with how many each has.")
+    pwp_self_targeting_candidates = GenericScalar(
+        village_id=graphene.Int(required=True), programme_id=graphene.UUID(), benefit_plan_id=graphene.UUID(),
+        search=graphene.String(), first=graphene.Int(), offset=graphene.Int(),
+        description="Registry households of a low-coverage village not yet in the programme and not enrolled in PCT, "
+                    "with a member aged 18-65 without a recorded disability; their PMT score is not a condition.")
     pwp_registered_households = GenericScalar(
         programme_id=graphene.UUID(required=True), search=graphene.String(), first=graphene.Int(), offset=graphene.Int())
 
@@ -306,7 +316,8 @@ class PwpRegistrationQuery(graphene.ObjectType):
         require(user, "gql_pwp_capture_perms")
         first, offset = _page(first, offset)
         programme = programme_for(user, programme_id)
-        households = _area_households(user, programme, paa_ids).exclude(pk__in=programme.households.values("household_id"))
+        households = _area_households(user, programme, paa_ids).exclude(pk__in=programme.households.values("household_id"))\
+            .exclude(pk__in=pct_enrolled())
         total, rows = _candidates_page(user, above_cutoff(households, programme.pmt_cutoff), programme, search, first, offset)
         from social_protection.models import GroupBeneficiary
         blocked = dict(GroupBeneficiary.objects.filter(
@@ -317,6 +328,14 @@ class PwpRegistrationQuery(graphene.ObjectType):
             row_["blocked"] = status
         return {"total_count": total, "households": rows,
                 "pmt_cutoff": None if programme.pmt_cutoff is None else str(programme.pmt_cutoff)}
+
+    def resolve_pwp_self_targeting_villages(self, info, programme_id=None, benefit_plan_id=None):
+        return resolve_self_targeting_villages(info.context.user, programme_id, benefit_plan_id)
+
+    def resolve_pwp_self_targeting_candidates(self, info, village_id, programme_id=None, benefit_plan_id=None,
+                                              search=None, first=None, offset=None):
+        return resolve_self_targeting_candidates(info.context.user, village_id, programme_id, benefit_plan_id, search,
+                                                 first, offset)
 
     def resolve_pwp_registered_households(self, info, programme_id, search=None, first=None, offset=None):
         user = info.context.user
@@ -331,10 +350,65 @@ class PwpRegistrationQuery(graphene.ObjectType):
                     .order_by("household__code", "pk")[offset:offset + first])
         rows = _households_with_members([enrollment.household for enrollment in page])
         for row_, enrollment in zip(rows, page):
-            row_.update(enrollment_id=str(enrollment.pk), pmt_score=str(enrollment.pmt_score),
-                        cutoff_used=str(enrollment.cutoff_used), status=enrollment.beneficiary.status,
+            row_.update(enrollment_id=str(enrollment.pk),
+                        pmt_score=None if enrollment.pmt_score is None else str(enrollment.pmt_score),
+                        cutoff_used=None if enrollment.cutoff_used is None else str(enrollment.cutoff_used),
+                        targeting=enrollment.targeting, status=enrollment.beneficiary.status,
                         registered_at=enrollment.created_at.isoformat())
         return {"total_count": total, "households": rows}
+
+
+def _self_targeting_programme(user, programme_id=None, benefit_plan_id=None):
+    """The programme self-targeting registers into, given directly or by its household benefit plan."""
+    require(user, "gql_pwp_capture_perms")
+    if programme_id:
+        return programme_for(user, programme_id)
+    if not benefit_plan_id:
+        raise ValidationError("Choose the programme.")
+    programme = PwpProgramme.objects.filter(benefit_plan_id=benefit_plan_id, is_active=True).first()
+    if programme is None:
+        raise ValidationError("This benefit plan has no PWP programme yet: register targeted households first, or "
+                              "set up its programme locations.")
+    return programme
+
+
+def resolve_self_targeting_villages(user, programme_id=None, benefit_plan_id=None):
+    programme = _self_targeting_programme(user, programme_id, benefit_plan_id)
+    area = RegistrationArea(user, programme).require()
+    rows = []
+    for village, enrolled in low_coverage_villages(programme, area):
+        place = _place(village)
+        rows.append({"id": village.pk, "name": village.name, "label": location_label(village),
+                     "ward": place[1] if len(place) > 1 else "", "district": place[2] if len(place) > 2 else "",
+                     "enrolled": enrolled, "open": SELF_TARGETING_BELOW - enrolled})
+    return {"villages": rows, "below": SELF_TARGETING_BELOW}
+
+
+def resolve_self_targeting_candidates(user, village_id, programme_id=None, benefit_plan_id=None, search=None,
+                                      first=None, offset=None):
+    first, offset = _page(first, offset)
+    programme = _self_targeting_programme(user, programme_id, benefit_plan_id)
+    area = RegistrationArea(user, programme).require()
+    village = Location.objects.filter(pk=village_id, type="V", validity_to__isnull=True).filter(
+        locations_under(area.ids)).first()
+    if village is None:
+        raise ValidationError("Choose a village of your registration area.")
+    enrolled = enrolled_by_village(programme.benefit_plan_id, [village.pk]).get(village.pk, 0)
+    from social_protection.models import GroupBeneficiary
+    households = Group.objects.filter(is_deleted=False, location_id=village.pk)\
+        .exclude(pk__in=programme.households.values("household_id"))\
+        .exclude(pk__in=GroupBeneficiary.objects.filter(benefit_plan_id=programme.benefit_plan_id, is_deleted=False,
+                                                        status="ACTIVE").values("group_id"))\
+        .exclude(pk__in=pct_enrolled())
+    total, rows = _candidates_page(user, households, programme, search, first, offset)
+    blocked = dict(GroupBeneficiary.objects.filter(
+        group_id__in=[row_["id"] for row_ in rows], benefit_plan_id=programme.benefit_plan_id, is_deleted=False,
+    ).exclude(status="ACTIVE").values_list("group_id", "status"))
+    for row_ in rows:
+        row_["blocked"] = blocked.get(UUID(row_["id"]))
+        row_["cutoff"] = None  # the cut-off is no condition for self-targeted households
+    return {"total_count": total, "households": rows, "village": _location_row(village), "enrolled": enrolled,
+            "open": max(0, SELF_TARGETING_BELOW - enrolled), "below": SELF_TARGETING_BELOW}
 
 
 class PwpPlanRegistrationQuery(graphene.ObjectType):
@@ -384,7 +458,7 @@ class PwpPlanRegistrationQuery(graphene.ObjectType):
         plan, programme = PwpPlanRegistrationQuery._plan(user, benefit_plan_id)
         from social_protection.models import GroupBeneficiary
         households = _area_households(user, programme, paa_ids).exclude(pk__in=GroupBeneficiary.objects.filter(
-            benefit_plan=plan, is_deleted=False, status="ACTIVE").values("group_id"))
+            benefit_plan=plan, is_deleted=False, status="ACTIVE").values("group_id")).exclude(pk__in=pct_enrolled())
         cutoff = programme.pmt_cutoff if programme else None
         total, rows = _candidates_page(user, above_cutoff(households, cutoff), programme, search, first, offset)
         blocked = dict(GroupBeneficiary.objects.filter(

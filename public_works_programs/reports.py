@@ -141,7 +141,8 @@ def enrolled(user, filters):
         "participant_list__spd")
     for participant in participants.order_by("enrollment__household__code", "individual__last_name"):
         household = participant.enrollment.household
-        source = (participant.enrollment.beneficiary.json_ext or {}).get("targeting_source") or "PCT_TARGETED"
+        source = participant.enrollment.targeting or (participant.enrollment.beneficiary.json_ext or {}).get(
+            "targeting_source") or "PCT_TARGETED"
         person = participant.individual
         rows.append(dict(places.of(household.location), subproject=participant.participant_list.spd.name,
                          role="BENEFICIARY", name=_name(person), sex=gender(person.json_ext),

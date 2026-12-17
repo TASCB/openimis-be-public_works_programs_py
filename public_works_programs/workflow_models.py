@@ -70,9 +70,15 @@ class PwpWorkingDaySettings(PwpRecord):
 class PwpHousehold(PwpRecord):
     beneficiary = models.OneToOneField("social_protection.GroupBeneficiary", on_delete=models.PROTECT, related_name="pwp_enrollment")
     programme = models.ForeignKey(PwpProgramme, on_delete=models.PROTECT, related_name="households")
+    PCT_TARGETED, SELF_TARGETED = "PCT_TARGETED", "SELF_TARGETED"
+    TARGETING = ((PCT_TARGETED, "Targeted, not enrolled in PCT"), (SELF_TARGETED, "Self-targeted"))
+
     household = models.ForeignKey("individual.Group", on_delete=models.PROTECT)
-    pmt_score = models.DecimalField(max_digits=12, decimal_places=6)
-    cutoff_used = models.DecimalField(max_digits=8, decimal_places=4)
+    # how it came in (SRS FR 3.1.1 / 3.1.2): from the targeted households above the PMT cut-off, or self-targeted in
+    # a village with few enrolled households, where the PMT score is not a condition (and may be missing)
+    targeting = models.CharField(max_length=16, choices=TARGETING, default=PCT_TARGETED)
+    pmt_score = models.DecimalField(max_digits=12, decimal_places=6, null=True, blank=True)
+    cutoff_used = models.DecimalField(max_digits=8, decimal_places=4, null=True, blank=True)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["programme", "household"], name="pwp_unique_programme_household")]

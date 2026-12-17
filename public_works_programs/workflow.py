@@ -131,6 +131,42 @@ def with_eligible_member(households):
     return households.filter(Exists(members))
 
 
+# SRS FR 3.1.1: CS-PW households come from those targeted but not enrolled in PCT. A household that is an active (or
+# suspended) beneficiary of the PCT benefit plan is enrolled in PCT, whatever its PMT score says.
+PCT_ENROLLED_STATUSES = ("ACTIVE", "SUSPENDED")
+# SRS FR 3.1.2: self-targeting is open in a village (mtaa, shehia) while the programme has fewer than this many
+# enrolled households there, and a batch may bring it up to this many
+SELF_TARGETING_BELOW = 10
+
+
+def pct_enrolled():
+    """The ids of households enrolled in PCT, as a subquery."""
+    from individual.apps import IndividualConfig
+    from social_protection.models import GroupBeneficiary
+    code = getattr(IndividualConfig, "pct_benefit_plan_code", None)
+    beneficiaries = GroupBeneficiary.objects.filter(benefit_plan__code=code, benefit_plan__is_deleted=False,
+                                                    is_deleted=False, status__in=PCT_ENROLLED_STATUSES)
+    return (beneficiaries if code else beneficiaries.none()).values("group_id")
+
+
+def enrolled_by_village(benefit_plan_id, village_ids):
+    """{village id: households enrolled (active) in the benefit plan there}."""
+    from social_protection.models import GroupBeneficiary
+    rows = GroupBeneficiary.objects.filter(benefit_plan_id=benefit_plan_id, is_deleted=False, status="ACTIVE",
+                                           group__is_deleted=False, group__location_id__in=list(village_ids))
+    return dict(rows.values("group__location_id").annotate(count=Count("id")).values_list("group__location_id", "count"))
+
+
+def low_coverage_villages(programme, area):
+    """The villages of the registration area where the programme has fewer than SELF_TARGETING_BELOW enrolled
+    households: [(village, enrolled)], by name."""
+    villages = list(Location.objects.filter(type="V", validity_to__isnull=True).filter(locations_under(area.ids))
+                    .select_related(LINEAGE).order_by("name", "id"))
+    counts = enrolled_by_village(programme.benefit_plan_id, [village.pk for village in villages])
+    return [(village, counts.get(village.pk, 0)) for village in villages
+            if counts.get(village.pk, 0) < SELF_TARGETING_BELOW]
+
+
 def descendants(roots):
     locations = set(roots)
     while roots:
@@ -161,6 +197,15 @@ def under(location_ids, prefix="location"):
     condition, path = Q(**{f"{prefix}_id__in": ids}), prefix
     for _ in range(3):
         path += "__parent"
+        condition |= Q(**{f"{path}_id__in": ids})
+    return condition
+
+
+def locations_under(location_ids):
+    """Locations that are one of `location_ids` or lie beneath one (`under` for the Location model itself)."""
+    ids = list(location_ids)
+    condition = Q(id__in=ids)
+    for path in ("parent", "parent__parent", "parent__parent__parent"):
         condition |= Q(**{f"{path}_id__in": ids})
     return condition
 
@@ -896,6 +941,10 @@ def execute(user, action, data):
         households = list(Group.objects.select_for_update().filter(pk__in=ids, is_deleted=False))
         if len(households) != len(ids):
             raise ValidationError("One or more households no longer exist.")
+        targeting = data.get("targeting") or PwpHousehold.PCT_TARGETED
+        if targeting not in dict(PwpHousehold.TARGETING):
+            raise ValidationError("Choose how the households were targeted.")
+        self_targeted = targeting == PwpHousehold.SELF_TARGETED
         inside = set(area.households(Group.objects.filter(pk__in=ids)).values_list("pk", flat=True))
         outside = sorted(household.code for household in households if household.pk not in inside)
         if outside:
@@ -903,6 +952,28 @@ def execute(user, action, data):
                                   f"assigned location and the programme's approved locations overlap.")
         registered = set(programme.households.filter(household_id__in=ids).values_list("household_id", flat=True))
         new_ids = ids - registered
+        in_pct = sorted(Group.objects.filter(pk__in=new_ids).filter(pk__in=pct_enrolled()).values_list("code", flat=True))
+        if in_pct:
+            raise ValidationError(f"Household {in_pct[0]} is enrolled in PCT. CS-PW households come from those "
+                                  f"targeted but not enrolled in PCT.")
+        if self_targeted:
+            new = [household for household in households if household.pk in new_ids]
+            villages = {household.location_id for household in new}
+            names = dict(Location.objects.filter(pk__in=villages, type="V").values_list("pk", "name"))
+            not_village = [household.code for household in new if household.location_id not in names]
+            if not_village:
+                raise ValidationError(f"Household {not_village[0]} is not in a village, mtaa or shehia, so it cannot "
+                                      f"be self-targeted.")
+            enrolled = enrolled_by_village(programme.benefit_plan_id, villages)
+            for village in sorted(villages, key=lambda pk: names.get(pk, "")):
+                adding = sum(1 for household in new if household.location_id == village)
+                already = enrolled.get(village, 0)
+                if already >= SELF_TARGETING_BELOW:
+                    raise ValidationError(f"{names.get(village)} already has {already} enrolled households. "
+                                          f"Self-targeting is for villages with fewer than {SELF_TARGETING_BELOW}.")
+                if already + adding > SELF_TARGETING_BELOW:
+                    raise ValidationError(f"{names.get(village)} has {already} enrolled households: self-target at "
+                                          f"most {SELF_TARGETING_BELOW - already} more there.")
         if new_ids and programme.households.count() + len(new_ids) > MAX_REGISTERED_HOUSEHOLDS:
             raise ValidationError(f"A programme can register at most {MAX_REGISTERED_HOUSEHOLDS:,} households.")
         households_with_workers = set(with_eligible_member(Group.objects.filter(pk__in=new_ids)).values_list("pk", flat=True))
@@ -912,7 +983,13 @@ def execute(user, action, data):
                 continue
             score = (household.json_ext or {}).get("pmt_score_household")
             cutoff = household_cutoff(programme, household)
-            if cutoff is None or not pmt_eligible(score, cutoff):
+            if self_targeted:
+                # the PMT score is no condition here: it is kept when there is one
+                try:
+                    score = number(score, "Household PMT score", minimum=-10 ** 6)
+                except ValidationError:
+                    score = None
+            elif cutoff is None or not pmt_eligible(score, cutoff):
                 raise ValidationError(f"Household {household.code} must be strictly above its PMT cutoff.")
             if household.pk not in households_with_workers:
                 raise ValidationError(f"Household {household.code} must have a member aged 18–65 without a recorded disability.")
@@ -921,13 +998,18 @@ def execute(user, action, data):
                 raise ValidationError(f"Household {household.code} has an inactive programme enrolment. Resolve it before registration.")
             if not beneficiary:
                 beneficiary = GroupBeneficiary(group=household, benefit_plan=programme.benefit_plan,
-                    status="ACTIVE", json_ext={"pwp_programme_id": str(programme.pk), "pmt_score": str(score), "pmt_cutoff": str(cutoff)})
+                    status="ACTIVE", json_ext={"pwp_programme_id": str(programme.pk), "pmt_score": str(score), "pmt_cutoff": str(cutoff),
+                                               "targeting_source": targeting})
+                beneficiary.save(user=user)
+            elif not (beneficiary.json_ext or {}).get("targeting_source"):
+                beneficiary.json_ext = dict(beneficiary.json_ext or {}, targeting_source=targeting)
                 beneficiary.save(user=user)
             obj, created = PwpHousehold.objects.get_or_create(programme=programme, household=household,
-                defaults={"created_by": user, "beneficiary": beneficiary, "pmt_score": score, "cutoff_used": cutoff})
+                defaults={"created_by": user, "beneficiary": beneficiary, "pmt_score": score, "cutoff_used": cutoff,
+                          "targeting": targeting})
             if created:
-                event(user, obj, action)
-        return {"registered": len(households), "programme_id": str(programme.pk)}
+                event(user, obj, action, comment="Self-targeted" if self_targeted else "")
+        return {"registered": len(households), "programme_id": str(programme.pk), "targeting": targeting}
     elif action == "capture_spd":
         programme = programme_for(user, data["programme_id"], lock=True)
         reference = UUID(str(data["client_reference"]))
