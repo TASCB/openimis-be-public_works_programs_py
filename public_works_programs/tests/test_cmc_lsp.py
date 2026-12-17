@@ -81,6 +81,19 @@ class CmcLspTest(TestCase):
         self.assertEqual(spd["cmc_review"]["status"], "APPROVED")
         self.assertIn("staff_manage", spd["permissions"])
 
+    def test_committees_page_lists_subprojects_still_without_one(self):
+        self.prepare()
+        info = SimpleNamespace(context=SimpleNamespace(user=self.paa))
+        listed = Query().resolve_pwp_cmcs(info, location_id=self.location.pk, status="NONE")
+        self.assertEqual((listed["total_count"], listed["counts"]["NONE"]), (1, 1))
+        self.assertEqual(listed["cmcs"][0]["spd"]["id"], str(self.spd.pk))
+        self.committee(submit=True, approve=False)
+        listed = Query().resolve_pwp_cmcs(info, location_id=self.location.pk)
+        self.assertEqual(listed["counts"], {"IN_REVIEW": 1, "NONE": 0})
+        self.assertEqual(listed["cmcs"][0]["programme"]["code"], self.programme.code)
+        self.assertEqual(listed["cmcs"][0]["review"]["current"]["code"], "PAA")
+        self.assertNotIn("members", listed["cmcs"][0])
+
     def test_committee_needs_an_approved_subproject_and_a_chair(self):
         self.prepare()
         self.spd.status = "RETURNED"

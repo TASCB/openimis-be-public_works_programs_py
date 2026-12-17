@@ -6,7 +6,7 @@ from graphene.types.generic import GenericScalar
 from .apps import PublicWorksProgramsConfig as Config
 from . import approvals
 from .workflow import require, scoped, today
-from .workflow_models import (PwpDailyAttendance, PwpLocationChange, PwpMuster,
+from .workflow_models import (PwpCmc, PwpDailyAttendance, PwpLocationChange, PwpMuster,
                               PwpParticipantList, PwpProgramme, PwpSectorChange, PwpSpd, PwpWageSettings,
                               PwpWorkingDaySettings)
 
@@ -54,10 +54,18 @@ class PwpHubQuery(graphene.ObjectType):
             {"page": "subprojects", "filter": "CHANGE_REVIEW"})
         add("review_completions", mine.get("completion", 0), "Completion reports awaiting your review",
             {"page": "subprojects", "filter": "COMPLETION_SUBMITTED"})
+        add("review_cmcs", mine.get("cmc", 0), "Committees (CMC) awaiting your review",
+            {"page": "committees", "filter": "IN_REVIEW"})
         add("returned_spds", by_spd.get("RETURNED", 0), "Subprojects returned for correction",
             {"page": "subprojects", "filter": "RETURNED"}, rights["capture"])
         add("register", to_register, "Approved subprojects waiting for participants",
             {"page": "subprojects", "filter": "PARTICIPANTS"}, rights["capture"])
+        cmcs = PwpCmc.objects.filter(spd__in=spds)
+        add("no_cmc", approved.exclude(pk__in=PwpCmc.objects.values("spd_id")).count(),
+            "Approved subprojects without a committee (CMC)", {"page": "committees", "filter": "NONE"},
+            rights["capture"])
+        add("returned_cmcs", cmcs.filter(status=PwpCmc.RETURNED).count(), "Committees (CMC) returned for correction",
+            {"page": "committees", "filter": "RETURNED"}, rights["capture"])
         add("returned_musters", by_muster.get("RETURNED", 0), "Muster rolls returned for correction",
             {"page": "musterRolls", "filter": "RETURNED"}, rights["capture"])
         add("recording", by_muster.get("DRAFT", 0), "Muster rolls still recording attendance",

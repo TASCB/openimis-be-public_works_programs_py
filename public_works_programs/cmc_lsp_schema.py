@@ -134,21 +134,44 @@ class PwpCmcLspQuery(graphene.ObjectType):
 
     def resolve_pwp_cmcs(self, info, programme_id=None, location_id=None, status=None, search=None, first=None,
                          offset=None):
+        """The Committees page: every committee in the user's area with what it is waiting for, or, with status
+        NONE, the approved subprojects that have no committee yet. `counts` has the number in each status."""
         user = info.context.user
         require(user, "gql_work_attendance_search_perms")
         first, offset = _page(first, offset)
-        cmcs = scoped(PwpCmc.objects.all(), user, "spd__location")
+        spds = scoped(PwpSpd.objects.filter(programme__is_active=True), user)
         if programme_id:
-            cmcs = cmcs.filter(spd__programme_id=programme_id)
+            spds = spds.filter(programme_id=programme_id)
         if location_id:
-            cmcs = cmcs.filter(_under(location_id, "spd__location"))
-        if status:
-            cmcs = cmcs.filter(status=status)
+            spds = spds.filter(_under(location_id, "location"))
+        cmcs = PwpCmc.objects.filter(spd__in=spds)
+        without = spds.filter(status="APPROVED").exclude(pk__in=PwpCmc.objects.values("spd_id"))
         if search:
             cmcs = cmcs.filter(Q(name__icontains=search) | Q(spd__name__icontains=search))
-        total = cmcs.count()
-        page = cmcs.select_related("spd__location__parent__parent__parent").order_by("spd__name", "pk")[offset:offset + first]
-        return {"total_count": total, "cmcs": [cmc_row(cmc) for cmc in page], "permissions": _permissions(user)}
+            without = without.filter(name__icontains=search)
+        counts = dict(cmcs.values("status").annotate(n=Count("pk")).values_list("status", "n"))
+        counts["NONE"] = without.count()
+        if status == "NONE":
+            total = counts["NONE"]
+            page = without.select_related("programme", "location__parent__parent__parent").order_by("name", "pk")[
+                offset:offset + first]
+            rows = [{"id": None, "name": None, "status": "NONE", "formed_on": None, "member_count": 0, "review": None,
+                     "programme": {"id": str(spd.programme_id), "code": spd.programme.code},
+                     "spd": {"id": str(spd.pk), "name": spd.name, "place": _place(spd.location), "status": spd.status,
+                             "start_date": str(spd.start_date), "end_date": str(spd.end_date)}} for spd in page]
+        else:
+            if status:
+                cmcs = cmcs.filter(status=status)
+            total = cmcs.count()
+            page = cmcs.select_related("spd__programme", "spd__location__parent__parent__parent").order_by(
+                "spd__name", "pk")[offset:offset + first]
+            rows = []
+            for cmc in page:
+                row_ = cmc_row(cmc, user if cmc.status == PwpCmc.IN_REVIEW else None)
+                row_["programme"] = {"id": str(cmc.spd.programme_id), "code": cmc.spd.programme.code}
+                row_.pop("members", None)
+                rows.append(row_)
+        return {"total_count": total, "cmcs": rows, "counts": counts, "permissions": _permissions(user)}
 
     def resolve_pwp_lsps(self, info, location_id=None, spd_id=None, search=None, include_inactive=False, first=None,
                          offset=None):
