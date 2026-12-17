@@ -714,7 +714,7 @@ def execute(user, action, data):
         "capture_spd": "gql_pwp_capture_perms", "resubmit_spd": "gql_pwp_capture_perms",
         "update_spd": "gql_pwp_capture_perms", "delete_spd": "gql_pwp_capture_perms",
         "create_muster": "gql_pwp_capture_perms", "save_attendance": "gql_pwp_capture_perms",
-        "submit_muster": "gql_pwp_capture_perms", "generate_region_payroll": "gql_pwp_payroll_perms",
+        "submit_muster": "gql_pwp_capture_perms", "generate_month_payroll": "gql_pwp_payroll_perms",
         # reviews: who signs each step is the approval flow's business (approvals.py), checked by the engine
         "review_spd": "gql_work_attendance_search_perms", "review_participants": "gql_work_attendance_search_perms",
         "review_muster": "gql_work_attendance_search_perms",
@@ -1050,8 +1050,8 @@ def execute(user, action, data):
             spd_id=data["spd_id"])
         participant_list = approvals.decide(user, participant_list, data.get("decision"), data.get("comment"))
         return {"id": str(participant_list.pk), "status": participant_list.status}
-    elif action == "generate_region_payroll":
-        return generate_region_payroll(user, data)
+    elif action == "generate_month_payroll":
+        return generate_month_payroll(user, data)
     elif action == "raise_participant_change":
         return raise_participant_change(user, data)
     elif action in ("paa_participant_change", "tmu_participant_change", "review_participant_change",
@@ -1143,18 +1143,17 @@ def region_of(location):
     return next((place for place in lineage(location) if place.type == "R"), None)
 
 
-def period_musters(programme_id, region_id, year, month):
-    """Every muster roll of the programme's subprojects in the region for that month, whoever can see them: a payroll
-    is complete only if none is left out."""
-    return PwpMuster.objects.filter(spd__programme_id=programme_id, year=year, month=month).filter(
-        under([region_id], "spd__location"))
+def period_musters(programme_id, year, month):
+    """Every muster roll of the programme's subprojects for that month, in every location and whoever can see them: a
+    payroll is complete only if none is left out."""
+    return PwpMuster.objects.filter(spd__programme_id=programme_id, year=year, month=month)
 
 
-def generate_region_payroll(user, data):
-    """One payroll for a programme's region and month, through the existing payroll approval, payment and
-    reconciliation pipeline. Every muster roll of that region and month must be approved first, because the region
-    and month can never be paid twice. Each household is paid once, for its present days on all those muster rolls,
-    at each roll's own daily wage, through its primary recipient or head."""
+def generate_month_payroll(user, data):
+    """One payroll for a programme's month, covering every location, through the existing payroll approval, payment
+    and reconciliation pipeline. Every muster roll of that month must be approved first, because a month can never be
+    paid twice. Each household is paid once, for its present days on all those muster rolls, at each roll's own daily
+    wage, through its primary recipient or head."""
     from contribution_plan.models import PaymentPlan
     from django.contrib.contenttypes.models import ContentType
     from payment_cycle.models import PaymentCycle
@@ -1164,12 +1163,11 @@ def generate_region_payroll(user, data):
     from social_protection.models import BenefitPlan
 
     programme = programme_for(user, data["programme_id"], lock=True)
-    region = Location.objects.get(pk=data["region_id"], type="R", validity_to__isnull=True)
     year, month = int(data["year"]), int(data["month"])
-    label = f"{region.name} {datetime.date(year, month, 1):%B %Y}"
-    if PwpPayrollBatch.objects.filter(programme=programme, region=region, year=year, month=month).exists():
-        raise ValidationError(f"The {label} payroll of {programme.code} already exists. A region and month are paid once.")
-    musters = list(period_musters(programme.pk, region.pk, year, month).select_for_update(of=("self",)).select_related("spd"))
+    label = f"{datetime.date(year, month, 1):%B %Y}"
+    if PwpPayrollBatch.objects.filter(programme=programme, year=year, month=month).exists():
+        raise ValidationError(f"The {label} payroll of {programme.code} already exists. A month is paid once.")
+    musters = list(period_musters(programme.pk, year, month).select_for_update(of=("self",)).select_related("spd"))
     still_open = [muster.spd.name for muster in musters if muster.status != "APPROVED"]
     if still_open:
         raise ValidationError(f"Every {label} muster roll must be approved first; still open: "
@@ -1178,12 +1176,18 @@ def generate_region_payroll(user, data):
         raise ValidationError(f"There is no {label} muster roll to pay.")
     if any(muster.payroll_id for muster in musters):
         raise ValidationError(f"Some {label} muster rolls are already in a payroll.")
+    # the region of each muster roll, kept on each payment line so a month's payroll can still be read by place
+    regions = {}
+    for muster in musters:
+        region = region_of(muster.spd.location)
+        regions[str(muster.pk)] = region.name if region else ""
     totals = {}
     for row in PwpDailyAttendance.objects.filter(muster__in=musters, present=True).values(
-            "enrollment_id", "muster__daily_wage").annotate(days=Count("id")):
-        entry = totals.setdefault(row["enrollment_id"], {"days": 0, "amount": Decimal(0)})
+            "enrollment_id", "muster_id", "muster__daily_wage").annotate(days=Count("id")):
+        entry = totals.setdefault(row["enrollment_id"], {"days": 0, "amount": Decimal(0), "regions": set()})
         entry["days"] += row["days"]
         entry["amount"] += row["days"] * row["muster__daily_wage"]
+        entry["regions"].add(regions[str(row["muster_id"])])
     from . import cmc_lsp
     staff = cmc_lsp.staff_payments(musters)
     if not totals and not staff:
@@ -1224,7 +1228,8 @@ def generate_region_payroll(user, data):
                                      json_ext={"pwp_household_id": str(enrollment.pk), "days_worked": total["days"],
                                                "payee_type": "BENEFICIARY",
                                                "pwp_muster_ids": [str(muster.pk) for muster in musters],
-                                               "region": region.name, "period": f"{year}-{month:02d}"})
+                                               "region": ", ".join(sorted(filter(None, total["regions"]))),
+                                               "period": f"{year}-{month:02d}"})
         benefit.save(user=user)
         PayrollBenefitConsumption(payroll=payroll, benefit=benefit).save(user=user)
     breakdown = {"BENEFICIARY": {"payees": len(totals), "days": sum(total["days"] for total in totals.values()),
@@ -1234,7 +1239,8 @@ def generate_region_payroll(user, data):
         benefit = BenefitConsumption(individual_id=individual_id, code=f"PWP-{payroll.pk}-{kind}-{individual_id}"[:255],
                                      date_due=due, amount=total["amount"], type="PWP",
                                      json_ext={"payee_type": kind, "days_worked": total["days"],
-                                               "pwp_muster_ids": total["musters"], "region": region.name,
+                                               "pwp_muster_ids": total["musters"],
+                                               "region": ", ".join(sorted(filter(None, {regions.get(muster_id) for muster_id in total["musters"]}))),
                                                "period": f"{year}-{month:02d}"})
         benefit.save(user=user)
         PayrollBenefitConsumption(payroll=payroll, benefit=benefit).save(user=user)
@@ -1245,7 +1251,7 @@ def generate_region_payroll(user, data):
     PayrollService(user).create_accept_payroll_task(payroll.pk, {})
     PwpMuster.objects.filter(pk__in=[muster.pk for muster in musters]).update(payroll=payroll)
     batch = PwpPayrollBatch.objects.create(
-        created_by=user, programme=programme, region=region, year=year, month=month, payroll=payroll,
+        created_by=user, programme=programme, year=year, month=month, payroll=payroll,
         households=len(totals), present_days=sum(total["days"] for total in totals.values()),
         amount=sum((Decimal(entry["amount"]) for entry in breakdown.values()), Decimal(0)), breakdown=breakdown)
     comment = f"{payroll.name}: {batch.households} households, {batch.present_days} days, TZS {batch.amount}"

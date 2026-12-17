@@ -479,18 +479,21 @@ def village_payments(user, filters):
 
 
 def monthly_payments(user, filters):
-    """FR 3.1.16: the month's regional payrolls, with their status in the payment pipeline."""
+    """FR 3.1.16: the month's payrolls, one per programme over every location, with their status in the payment
+    pipeline. A payroll is listed when one of its muster rolls lies in the user's area (and the chosen location)."""
     year, month = _period(filters)
-    batches = scoped(PwpPayrollBatch.objects.filter(year=year, month=month), user, "region").select_related(
-        "programme", "region", "payroll")
+    musters = scoped(PwpMuster.objects.filter(year=year, month=month, payroll__isnull=False), user, "spd__location")
+    if filters.get("location_id"):
+        musters = musters.filter(under([int(filters["location_id"])], "spd__location"))
+    batches = PwpPayrollBatch.objects.filter(year=year, month=month, payroll_id__in=musters.values("payroll_id"))\
+        .select_related("programme", "region", "payroll")
     if filters.get("programme_id"):
         batches = batches.filter(programme_id=filters["programme_id"])
-    if filters.get("location_id"):
-        batches = batches.filter(under([int(filters["location_id"])], "region"))
     rows = []
-    for batch in batches.order_by("region__name"):
+    for batch in batches.order_by("programme__code", "region__name"):
         breakdown = batch.breakdown or {}
-        rows.append({"region": batch.region.name, "programme": batch.programme.code, "payroll": batch.payroll.name,
+        # payrolls generated per region before they covered the whole month keep their region
+        rows.append({"region": batch.region.name if batch.region else "All locations", "programme": batch.programme.code, "payroll": batch.payroll.name,
                      "payroll_status": getattr(batch.payroll, "status", "") or "",
                      "households": batch.households, "present_days": batch.present_days,
                      "beneficiary_amount": (breakdown.get("BENEFICIARY") or {}).get("amount", str(batch.amount)),

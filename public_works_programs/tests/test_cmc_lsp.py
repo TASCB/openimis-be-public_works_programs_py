@@ -174,9 +174,8 @@ class CmcLspTest(TestCase):
         execute(self.paa, "submit_muster", {"id": self.muster.pk})
         execute(self.paa, "paa_muster", {"id": self.muster.pk, "decision": "APPROVED"})
         execute(self.tmu, "tmu_muster", {"id": self.muster.pk, "decision": "APPROVED"})
-        region = self.location.parent.parent.parent
-        result = execute(self.paa, "generate_region_payroll", {
-            "programme_id": self.programme.pk, "region_id": region.pk, "year": self.day.year, "month": self.day.month,
+        result = execute(self.paa, "generate_month_payroll", {
+            "programme_id": self.programme.pk, "year": self.day.year, "month": self.day.month,
             "payment_plan_id": self.payment_plan.pk, "payment_cycle_id": self.cycle.pk, "payment_method": self.payment_method})
         self.assertEqual(result["breakdown"]["CMC"], {"payees": 2, "days": 2, "amount": "4000.00"})
         self.assertEqual(result["breakdown"]["LSP"], {"payees": 1, "days": 1, "amount": "5000.00"})
@@ -198,10 +197,9 @@ class CmcLspTest(TestCase):
         execute(self.paa, "submit_muster", {"id": self.muster.pk})
         execute(self.paa, "paa_muster", {"id": self.muster.pk, "decision": "APPROVED"})
         execute(self.tmu, "tmu_muster", {"id": self.muster.pk, "decision": "APPROVED"})
-        region = self.location.parent.parent.parent
         with self.assertRaisesMessage(ValidationError, "CMC daily rate"):
-            execute(self.paa, "generate_region_payroll", {
-                "programme_id": self.programme.pk, "region_id": region.pk, "year": self.day.year, "month": self.day.month,
+            execute(self.paa, "generate_month_payroll", {
+                "programme_id": self.programme.pk, "year": self.day.year, "month": self.day.month,
                 "payment_plan_id": self.payment_plan.pk, "payment_cycle_id": self.cycle.pk,
                 "payment_method": self.payment_method})
 

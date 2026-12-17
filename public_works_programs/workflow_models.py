@@ -138,7 +138,7 @@ class PwpMuster(PwpRecord):
                                         related_name="musters")
     paa_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
     tmu_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
-    # the payroll of its programme, region and month (several muster rolls share it)
+    # the payroll of its programme and month, over every location (several muster rolls share it)
     payroll = models.ForeignKey("payroll.Payroll", null=True, blank=True, on_delete=models.PROTECT, related_name="pwp_musters")
     # CMC member and LSP daily rates in force for the muster's month (empty when the programme has none)
     cmc_daily_wage = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True)
@@ -301,10 +301,11 @@ class PwpSectorChange(PwpRecord):
 
 
 class PwpPayrollBatch(PwpRecord):
-    """The one payroll of a programme's region for a month: every approved muster roll of the programme's subprojects
-    in that region, paid per household. A region and month are never paid twice."""
+    """The one payroll of a programme for a month: every approved muster roll of the programme's subprojects, in every
+    location, paid per household. A month is never paid twice. `region` is left empty: it was set only on the
+    per-region payrolls generated before payrolls covered the whole month."""
     programme = models.ForeignKey(PwpProgramme, on_delete=models.PROTECT, related_name="payroll_batches")
-    region = models.ForeignKey("location.Location", on_delete=models.PROTECT, related_name="+")
+    region = models.ForeignKey("location.Location", on_delete=models.PROTECT, related_name="+", null=True, blank=True)
     year = models.PositiveSmallIntegerField()
     month = models.PositiveSmallIntegerField()
     payroll = models.OneToOneField("payroll.Payroll", on_delete=models.PROTECT, related_name="pwp_batch")
@@ -315,8 +316,7 @@ class PwpPayrollBatch(PwpRecord):
     breakdown = models.JSONField(default=dict, blank=True)
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["programme", "region", "year", "month"],
-                                               name="pwp_one_payroll_per_region_month")]
+        constraints = [models.UniqueConstraint(fields=["programme", "year", "month"], name="pwp_one_payroll_per_month")]
 
 
 # --- Community Management Committees and Local Service Providers (SRS FR 3.1.5, 3.1.9-3.1.13) ---

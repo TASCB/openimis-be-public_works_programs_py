@@ -62,7 +62,7 @@ class PwpHubQuery(graphene.ObjectType):
             {"page": "musterRolls", "filter": "RETURNED"}, rights["capture"])
         add("recording", by_muster.get("DRAFT", 0), "Muster rolls still recording attendance",
             {"page": "musterRolls", "filter": "DRAFT"}, rights["capture"])
-        add("payroll", awaiting_payroll, "Approved muster rolls waiting for their region's payroll",
+        add("payroll", awaiting_payroll, "Approved muster rolls waiting for their month's payroll",
             {"page": "payrolls"}, rights["payroll"])
         add("baseline", approved.filter(implementation_status="IN_PROGRESS").exclude(
             photos__kind="BASELINE", photos__is_deleted=False).count(), "Subprojects at work without a baseline photo",

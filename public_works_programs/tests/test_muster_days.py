@@ -208,15 +208,14 @@ class MusterDayTest(TestCase):
         execute(self.paa, "paa_muster", {"id": muster.pk, "decision": "APPROVED"})
         execute(self.tmu, "tmu_muster", {"id": muster.pk, "decision": "APPROVED"})
 
-    def test_one_payroll_per_region_and_month_pays_each_household_once(self):
+    def test_one_payroll_per_month_pays_each_household_once(self):
         from unittest.mock import patch
         from payroll.models import BenefitConsumption
         from payroll.services import PayrollService
-        from public_works_programs.workflow import region_of
         self.prepare(working_days=1)
         first = self.muster
         self.save(1, self.date(3), [self.present(self.first, self.worker), self.present(self.second, self.neighbour)])
-        # a second subproject in the same region and month: the first household sends the son there
+        # a second subproject in the same month: the first household sends the son there
         spd = self.listed_spd()
         PwpParticipant.objects.create(created_by=self.paa, participant_list=spd.participant_list,
                                       enrollment=self.first, individual=self.son)
@@ -230,14 +229,15 @@ class MusterDayTest(TestCase):
         self.assertIsNone(periods.errors, periods.errors)
         period = periods.data["pwpPayrollPeriods"]["periods"][0]
         self.assertEqual((period["state"], period["approved"], len(period["open"])), ("WAITING", 1, 1))
-        data = {"programme_id": self.programme.pk, "region_id": region_of(self.location).pk, "year": self.day.year,
+        self.assertEqual([(row["musters"], row["approved"]) for row in period["regions"]], [(2, 1)])
+        data = {"programme_id": self.programme.pk, "year": self.day.year,
                 "month": self.day.month, "payment_plan_id": self.payment_plan.pk, "payment_cycle_id": self.cycle.pk,
                 "payment_method": self.payment_method}
         with self.assertRaisesMessage(ValidationError, "still open: Site"):
-            execute(self.paa, "generate_region_payroll", data)
+            execute(self.paa, "generate_month_payroll", data)
         self.approve_muster(second)
         with patch.object(PayrollService, "create_accept_payroll_task"):
-            result = execute(self.paa, "generate_region_payroll", data)
+            result = execute(self.paa, "generate_month_payroll", data)
         self.assertEqual((result["households"], result["present_days"], result["amount"]), (2, 3, "9000.00"))
         amounts = sorted(BenefitConsumption.objects.filter(type="PWP").values_list("amount", flat=True))
         self.assertEqual(amounts, [3000, 6000])  # the first household is paid once for both of its days

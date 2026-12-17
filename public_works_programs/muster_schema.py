@@ -69,60 +69,72 @@ class PwpMusterQuery(graphene.ObjectType):
 
     pwp_payroll_periods = GenericScalar(
         programme_id=graphene.UUID(),
-        description="Each programme, region and month with muster rolls: how many are approved and waiting, still "
-                    "open or paid, what an approved period comes to, and its payroll once generated.")
+        description="Each programme and month with muster rolls, over every location: how many are approved and "
+                    "waiting, still open or paid, what an approved period comes to, the same by region, and its "
+                    "payroll once generated.")
     pwp_payroll_options = GenericScalar(programme_id=graphene.UUID(required=True))
 
     def resolve_pwp_payroll_periods(self, info, programme_id=None):
         user = info.context.user
         require(user, "gql_work_attendance_search_perms")
-        musters = scoped(PwpMuster.objects.filter(spd__programme__is_active=True), user, "spd__location").select_related(
-            "spd__programme", "spd__location__parent__parent__parent")
+        visible = scoped(PwpMuster.objects.filter(spd__programme__is_active=True), user, "spd__location")
         if programme_id:
-            musters = musters.filter(spd__programme_id=programme_id)
+            visible = visible.filter(spd__programme_id=programme_id)
+        # a month's payroll covers every location, so a month the user sees counts every muster roll in it, also
+        # those outside the user's area: a month is ready only when all of them are approved
+        keys = set(visible.values_list("spd__programme_id", "year", "month").distinct())
+        musters = PwpMuster.objects.filter(spd__programme_id__in={key[0] for key in keys}).select_related(
+            "spd__programme", "spd__location__parent__parent__parent")
+        musters = [muster for muster in musters if (muster.spd.programme_id, muster.year, muster.month) in keys]
         present = {row["muster_id"]: row for row in PwpDailyAttendance.objects.filter(
             muster__in=musters, present=True).values("muster_id").annotate(days=Count("pk"))}
         households = {}
         for muster_id, enrollment_id in PwpDailyAttendance.objects.filter(muster__in=musters, present=True).values_list(
                 "muster_id", "enrollment_id").distinct():
             households.setdefault(muster_id, set()).add(enrollment_id)
-        batches = {(b.programme_id, b.region_id, b.year, b.month): b for b in PwpPayrollBatch.objects.select_related(
+        batches = {(b.programme_id, b.year, b.month): b for b in PwpPayrollBatch.objects.select_related(
             "payroll", "created_by")}
+        def blank():
+            return {"musters": 0, "approved": 0, "open": [], "paid": 0, "present_days": 0, "amount": 0,
+                    "households": set()}
+
         periods = {}
         for muster in musters:
             region = region_of(muster.spd.location)
-            if region is None:
-                continue
-            key = (muster.spd.programme_id, region.pk, muster.year, muster.month)
+            key = (muster.spd.programme_id, muster.year, muster.month)
             period = periods.setdefault(key, {
                 "programme": {"id": str(muster.spd.programme_id), "code": muster.spd.programme.code,
                               "name": muster.spd.programme.name},
-                "region": {"id": region.pk, "name": region.name}, "year": muster.year, "month": muster.month,
-                "musters": 0, "approved": 0, "open": [], "paid": 0, "present_days": 0, "amount": 0,
-                "households": set()})
-            period["musters"] += 1
+                "year": muster.year, "month": muster.month, "regions": {}, **blank()})
+            name = region.name if region else ""
+            place = period["regions"].setdefault(name, {"name": name, **blank()})
             days = present.get(muster.pk, {}).get("days", 0)
-            if muster.payroll_id:
-                period["paid"] += 1
-            elif muster.status == "APPROVED":
-                period["approved"] += 1
-                period["present_days"] += days
-                period["amount"] += days * muster.daily_wage
-                period["households"] |= households.get(muster.pk, set())
-            else:
-                period["open"].append({"id": str(muster.pk), "spd": muster.spd.name, "status": muster.status})
+            for row in (period, place):
+                row["musters"] += 1
+                if muster.payroll_id:
+                    row["paid"] += 1
+                elif muster.status == "APPROVED":
+                    row["approved"] += 1
+                    row["present_days"] += days
+                    row["amount"] += days * muster.daily_wage
+                    row["households"] |= households.get(muster.pk, set())
+                else:
+                    row["open"].append({"id": str(muster.pk), "spd": muster.spd.name, "status": muster.status,
+                                        "region": name})
         rows = []
         for key, period in periods.items():
             batch = batches.get(key)
-            period["households"] = len(period.pop("households"))
-            period["amount"] = str(period["amount"])
+            for row in (period, *period["regions"].values()):
+                row["households"] = len(row.pop("households"))
+                row["amount"] = str(row["amount"])
+            period["regions"] = sorted(period["regions"].values(), key=lambda row: row["name"])
             period["state"] = "PAID" if batch else "WAITING" if period["open"] else "READY" if period["approved"] else "EMPTY"
             period["payroll"] = None if batch is None else {
                 "id": str(batch.payroll_id), "name": batch.payroll.name, "status": str(batch.payroll.status),
                 "households": batch.households, "present_days": batch.present_days, "amount": str(batch.amount),
                 "generated_by": _user_name(batch.created_by), "generated_at": batch.created_at.isoformat()}
             rows.append(period)
-        rows.sort(key=lambda row: (-row["year"], -row["month"], row["programme"]["code"], row["region"]["name"]))
+        rows.sort(key=lambda row: (-row["year"], -row["month"], row["programme"]["code"]))
         return {"periods": rows, "can_generate": user.has_perms(Config.gql_pwp_payroll_perms)}
 
     def resolve_pwp_payroll_options(self, info, programme_id):
