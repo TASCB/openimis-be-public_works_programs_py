@@ -24,7 +24,7 @@ class PwpHubQuery(graphene.ObjectType):
             "payroll": "gql_pwp_payroll_perms", "settings": "gql_pwp_settings_manage_perms",
             "sectors": "gql_pwp_sector_approve_perms", "locations": "gql_pwp_location_approve_perms",
             "progress": "gql_pwp_progress_perms", "completion": "gql_pwp_completion_perms",
-            "certificate": "gql_pwp_certificate_perms"}.items()}
+            "certificate": "gql_pwp_certificate_perms", "record": "gql_pwp_payment_record_perms"}.items()}
         spds = scoped(PwpSpd.objects.filter(programme__is_active=True), user)
         lists = PwpParticipantList.objects.filter(spd__in=spds)
         musters = scoped(PwpMuster.objects.filter(spd__programme__is_active=True), user, "spd__location")
@@ -56,6 +56,21 @@ class PwpHubQuery(graphene.ObjectType):
             {"page": "subprojects", "filter": "COMPLETION_SUBMITTED"})
         add("review_cmcs", mine.get("cmc", 0), "Committees (CMC) awaiting your review",
             {"page": "committees", "filter": "IN_REVIEW"})
+        add("review_payrolls", mine.get("payroll", 0), "Payrolls awaiting your PAA review",
+            {"page": "payrolls", "filter": "PAA_REVIEW"})
+        add("review_epayments", mine.get("epayment", 0), "Electronic payment lists awaiting your review or approval",
+            {"page": "payrolls", "filter": "EPAYMENT_REVIEW"})
+        from .workflow_models import PwpPayrollBatch
+        batches = PwpPayrollBatch.objects.filter(programme__in=scoped(PwpProgramme.objects.filter(is_active=True), user))
+        add("returned_payrolls", batches.filter(status=PwpPayrollBatch.RETURNED).count(),
+            "Payrolls a PAA returned", {"page": "payrolls", "filter": "RETURNED"}, rights["payroll"])
+        add("epayment_lists", batches.filter(status=PwpPayrollBatch.EPAYMENT).count(),
+            "Payrolls approved by every PAA: prepare the electronic payment lists",
+            {"page": "payrolls", "filter": "EPAYMENT"}, rights["payroll"])
+        add("record_payments", batches.filter(status=PwpPayrollBatch.ACCEPTANCE,
+                                              payroll__status="APPROVE_FOR_PAYMENT").count(),
+            "Payrolls being paid: record payments made outside the electronic lists",
+            {"page": "payrolls", "filter": "PAYMENT"}, rights["record"])
         add("returned_spds", by_spd.get("RETURNED", 0), "Subprojects returned for correction",
             {"page": "subprojects", "filter": "RETURNED"}, rights["capture"])
         add("register", to_register, "Approved subprojects waiting for participants",

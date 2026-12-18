@@ -786,6 +786,10 @@ def execute(user, action, data):
     if action in progress.ACTIONS:
         require(user, progress.ACTIONS[action])
         return progress.execute(user, action, data)
+    from . import payments
+    if action in payments.ACTIONS:
+        require(user, payments.ACTIONS[action])
+        return payments.execute(user, action, data)
     if action not in permissions:
         raise ValidationError("Unknown PWP action.")
     if action != "save_attendance":
@@ -1243,7 +1247,6 @@ def generate_month_payroll(user, data):
     from payment_cycle.models import PaymentCycle
     from payroll.models import BenefitConsumption, PaymentPoint, Payroll, PayrollBenefitConsumption
     from payroll.payments_registry import PaymentMethodStorage
-    from payroll.services import PayrollService
     from social_protection.models import BenefitPlan
 
     programme = programme_for(user, data["programme_id"], lock=True)
@@ -1265,13 +1268,18 @@ def generate_month_payroll(user, data):
     for muster in musters:
         region = region_of(muster.spd.location)
         regions[str(muster.pk)] = region.name if region else ""
+    # and its PAA: each PAA reviews the lines earned in its subprojects (SRS FR 3.1.14)
+    from . import payments
+    paas = payments.muster_paas(musters)
     totals = {}
     for row in PwpDailyAttendance.objects.filter(muster__in=musters, present=True).values(
             "enrollment_id", "muster_id", "muster__daily_wage").annotate(days=Count("id")):
-        entry = totals.setdefault(row["enrollment_id"], {"days": 0, "amount": Decimal(0), "regions": set()})
+        entry = totals.setdefault(row["enrollment_id"], {"days": 0, "amount": Decimal(0), "regions": set(), "paas": {}})
         entry["days"] += row["days"]
         entry["amount"] += row["days"] * row["muster__daily_wage"]
         entry["regions"].add(regions[str(row["muster_id"])])
+        paa_id = paas[str(row["muster_id"])].pk
+        entry["paas"][paa_id] = entry["paas"].get(paa_id, Decimal(0)) + row["days"] * row["muster__daily_wage"]
     from . import cmc_lsp
     staff = cmc_lsp.staff_payments(musters)
     if not totals and not staff:
@@ -1300,6 +1308,7 @@ def generate_month_payroll(user, data):
                       payment_method=method, payment_point=point)
     payroll.save(user=user)
     due = datetime.date(year, month, calendar.monthrange(year, month)[1])
+    line_paas = []
     for enrollment in PwpHousehold.objects.filter(pk__in=list(totals)).select_related("household"):
         members = GroupIndividual.objects.filter(group_id=enrollment.household_id, is_deleted=False,
                                                  individual__is_deleted=False)
@@ -1313,31 +1322,39 @@ def generate_month_payroll(user, data):
                                                "payee_type": "BENEFICIARY",
                                                "pwp_muster_ids": [str(muster.pk) for muster in musters],
                                                "region": ", ".join(sorted(filter(None, total["regions"]))),
-                                               "period": f"{year}-{month:02d}"})
+                                               "period": f"{year}-{month:02d}",
+                                               **payments.line_paa_fields(total["paas"])})
         benefit.save(user=user)
         PayrollBenefitConsumption(payroll=payroll, benefit=benefit).save(user=user)
+        line_paas.append(total["paas"])
     breakdown = {"BENEFICIARY": {"payees": len(totals), "days": sum(total["days"] for total in totals.values()),
                                  "amount": str(sum((total["amount"] for total in totals.values()), Decimal(0)))}}
     # CMC members and LSPs are paid as themselves, at the muster rolls' CMC / LSP daily rates (SRS FR 3.1.13)
     for (kind, individual_id), total in sorted(staff.items(), key=lambda item: (item[0][0], str(item[0][1]))):
+        # a committee member or provider is paid from the PAA of their (first) subproject
+        staff_paas = {paas[str(total["musters"][0])].pk: total["amount"]}
         benefit = BenefitConsumption(individual_id=individual_id, code=f"PWP-{payroll.pk}-{kind}-{individual_id}"[:255],
                                      date_due=due, amount=total["amount"], type="PWP",
                                      json_ext={"payee_type": kind, "days_worked": total["days"],
                                                "pwp_muster_ids": total["musters"],
                                                "region": ", ".join(sorted(filter(None, {regions.get(muster_id) for muster_id in total["musters"]}))),
-                                               "period": f"{year}-{month:02d}"})
+                                               "period": f"{year}-{month:02d}",
+                                               **payments.line_paa_fields(staff_paas)})
         benefit.save(user=user)
         PayrollBenefitConsumption(payroll=payroll, benefit=benefit).save(user=user)
+        line_paas.append(staff_paas)
         entry = breakdown.setdefault(kind, {"payees": 0, "days": 0, "amount": "0"})
         entry["payees"] += 1
         entry["days"] += total["days"]
         entry["amount"] = str(Decimal(entry["amount"]) + total["amount"])
-    PayrollService(user).create_accept_payroll_task(payroll.pk, {})
     PwpMuster.objects.filter(pk__in=[muster.pk for muster in musters]).update(payroll=payroll)
     batch = PwpPayrollBatch.objects.create(
         created_by=user, programme=programme, year=year, month=month, payroll=payroll,
         households=len(totals), present_days=sum(total["days"] for total in totals.values()),
         amount=sum((Decimal(entry["amount"]) for entry in breakdown.values()), Decimal(0)), breakdown=breakdown)
+    # each PAA reviews its share before the payroll goes on (FR 3.1.14); acceptance comes after the electronic
+    # payment lists are approved (payments.after_review)
+    payments.start_reviews(user, batch, line_paas)
     comment = f"{payroll.name}: {batch.households} households, {batch.present_days} days, TZS {batch.amount}"
     event(user, batch, "generate_payroll", comment=comment)
     for muster in musters:

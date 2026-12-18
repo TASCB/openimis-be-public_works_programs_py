@@ -31,10 +31,22 @@ FLOWS = {
     "change": ("PWP_PARTICIPANT_CHANGE_APPROVAL", "Public Works — participant exit or replacement", "PwpParticipantChange"),
     "cmc": ("PWP_CMC_APPROVAL", "Public Works — community management committee", "PwpCmc"),
     "completion": ("PWP_COMPLETION_APPROVAL", "Public Works — subproject completion report", "PwpCompletionReport"),
+    "payroll": ("PWP_PAYROLL_APPROVAL", "Public Works — PAA review of a payroll", "PwpPayrollReview"),
+    "epayment": ("PWP_EPAYMENT_APPROVAL", "Public Works — PAA electronic payment list", "PwpEpaymentList"),
+}
+# Flows whose default steps are not PAA then TMU: payments are reviewed in the PAA (SRS FR 3.1.14, 3.1.18), and TMU,
+# who generated the payroll and prepared the lists, may not sign them
+FLOW_DEFAULTS = {
+    "payroll": {"steps": [{"code": "PAA", "label": "PAA review", "required_right": "215010"}],
+                "enforce_requester_not_approver": True},
+    "epayment": {"steps": [{"code": "PAA", "label": "PAA review", "required_right": "215010"},
+                           {"code": "PAA_APPROVAL", "label": "PAA approval", "required_right": "215047"}],
+                 "enforce_requester_not_approver": True},
 }
 DOMAIN_PREFIX = "public_works_programs."
 WHAT = {"spd": "subproject", "list": "participant list", "muster": "muster roll", "change": "change",
-        "cmc": "committee", "completion": "completion report"}
+        "cmc": "committee", "completion": "completion report", "payroll": "payroll share",
+        "epayment": "electronic payment list"}
 
 
 def kind_of(obj):
@@ -67,6 +79,10 @@ def _summary(obj):
         return {"what": "Community management committee", "name": obj.name, "subproject": obj.spd.name}
     if kind == "completion":
         return {"what": "Subproject completion report", "name": obj.spd.name, "outcome": obj.outcome}
+    if kind in ("payroll", "epayment"):
+        batch = obj.batch
+        return {"what": "PAA payroll review" if kind == "payroll" else "PAA electronic payment list",
+                "name": f"{batch.programme.code} {batch.year}-{batch.month:02d} · {obj.paa.name}"}
     person = obj.participant.individual
     return {"what": "Participant exit or replacement", "name": f"{person.first_name} {person.last_name}",
             "subproject": obj.participant_list.spd.name}
@@ -215,6 +231,9 @@ def sync(model, pk):
     obj.status = target
     obj.save(update_fields=["status", "updated_at"])
     _event(request, obj, previous, _last_comment(request))
+    if kind_of(obj) in ("payroll", "epayment"):
+        from .payments import after_review
+        after_review(obj)
     return obj
 
 
@@ -354,7 +373,9 @@ def seed_flows(apps, schema_editor):
     if admin is None:
         return
     for kind, (code, name, model) in FLOWS.items():
-        config = {"steps": [dict(step) for step in DEFAULT_STEPS], "enforce_distinct_approvers": True}
+        defaults = FLOW_DEFAULTS.get(kind, {})
+        config = {"steps": [dict(step) for step in defaults.get("steps", DEFAULT_STEPS)], "enforce_distinct_approvers": True,
+                  **{key: value for key, value in defaults.items() if key != "steps"}}
         flow = ApprovalFlow.objects.filter(code=code).first()
         if flow is None:
             ApprovalFlow.objects.create(id=uuid.uuid4(), code=code, name=name, domain=DOMAIN_PREFIX + model,

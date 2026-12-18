@@ -56,6 +56,11 @@ DEFAULT_CONFIG = {
     "gql_pwp_cmc_register_perms": ["215044"],  # register, edit, send for review, reopen a committee
     "gql_pwp_lsp_search_perms": ["215045"],
     "gql_pwp_lsp_register_perms": ["215046"],  # register, edit, deactivate, assign to and end on subprojects
+    # Paying the payroll (SRS FR 3.1.14-3.1.19): PAA review of the payroll share and of the electronic payment list
+    # use 215010; the electronic list's second step, PAA approval, has its own right; TMU records the payments made
+    # outside the electronic lists (committee members, service providers, households without an account)
+    "gql_pwp_epayment_approve_perms": ["215047"],
+    "gql_pwp_payment_record_perms": ["215048"],
     # LSP accounts: record beneficiary attendance, only on the subprojects the LSP is assigned to
     "gql_pwp_lsp_capture_perms": ["215014"],
     # Subproject progress (SRS FR 3.1.22-3.1.24): photos and data sheet updates (PSSNC, PSSNA, TMO)
@@ -118,6 +123,8 @@ class PublicWorksProgramsConfig(AppConfig):
     gql_pwp_cmc_register_perms = None
     gql_pwp_lsp_search_perms = None
     gql_pwp_lsp_register_perms = None
+    gql_pwp_epayment_approve_perms = None
+    gql_pwp_payment_record_perms = None
     gql_pwp_lsp_capture_perms = None
     gql_pwp_progress_perms = None
     gql_pwp_completion_perms = None

@@ -320,9 +320,73 @@ class PwpPayrollBatch(PwpRecord):
     amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     # {payee type: {"payees", "days", "amount"}} for BENEFICIARY, CMC and LSP lines
     breakdown = models.JSONField(default=dict, blank=True)
+    # Where the payroll is before payment (SRS FR 3.1.14, 3.1.17, 3.1.18): each PAA reviews its share (PAA_REVIEW),
+    # TMU prepares the PAAs' electronic payment lists (EPAYMENT), each PAA reviews and approves its list
+    # (EPAYMENT_REVIEW), then the payroll goes to acceptance (ACCEPTANCE) and on to the payment window. RETURNED: a
+    # PAA sent its share or list back. Payrolls generated before these reviews existed are in ACCEPTANCE.
+    PAA_REVIEW, RETURNED, EPAYMENT, EPAYMENT_REVIEW, ACCEPTANCE = (
+        "PAA_REVIEW", "RETURNED", "EPAYMENT", "EPAYMENT_REVIEW", "ACCEPTANCE")
+    status = models.CharField(max_length=20, default=PAA_REVIEW)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["programme", "year", "month"], name="pwp_one_payroll_per_month")]
+
+
+class PwpPayrollReview(PwpRecord):
+    """One PAA's review of its share of a month's payroll (SRS FR 3.1.14): the lines of the subprojects in that PAA,
+    reviewed on the PWP_PAYROLL_APPROVAL flow before the payroll can go on."""
+    IN_REVIEW, APPROVED, RETURNED = "IN_REVIEW", "APPROVED", "RETURNED"
+    batch = models.ForeignKey(PwpPayrollBatch, on_delete=models.CASCADE, related_name="reviews")
+    paa = models.ForeignKey("location.Location", on_delete=models.PROTECT, related_name="+")
+    status = models.CharField(max_length=24, default=IN_REVIEW)
+    approval_request = models.UUIDField(null=True, blank=True)
+    payees = models.PositiveIntegerField(default=0)
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["batch", "paa"], name="pwp_one_payroll_review_per_paa")]
+
+
+class PwpEpaymentList(PwpRecord):
+    """One PAA's electronic payment list for a month's payroll (SRS FR 3.1.17, 3.1.18): its lines paired with the
+    verified, pre-audited payment accounts the payment module holds, prepared by TMU and reviewed and approved by the
+    PAA on the PWP_EPAYMENT_APPROVAL flow. `lines` is the list as prepared: [{benefit_id, payee, payee_type,
+    amount, account_id, account, fsp_type, fsp_name}], account fields empty for a line with no eligible account (it is
+    paid outside the electronic lists and recorded by hand)."""
+    IN_REVIEW, APPROVED, RETURNED = "IN_REVIEW", "APPROVED", "RETURNED"
+    batch = models.ForeignKey(PwpPayrollBatch, on_delete=models.CASCADE, related_name="epayment_lists")
+    paa = models.ForeignKey("location.Location", on_delete=models.PROTECT, related_name="+")
+    status = models.CharField(max_length=24, default=IN_REVIEW)
+    approval_request = models.UUIDField(null=True, blank=True)
+    lines = models.JSONField(default=list, blank=True)
+    with_account = models.PositiveIntegerField(default=0)
+    with_account_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    without_account = models.PositiveIntegerField(default=0)
+    without_account_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["batch", "paa"], name="pwp_one_epayment_list_per_paa")]
+
+
+class PwpPaymentReceipt(PwpRecord):
+    """A payment receipt note (SRS FR 3.1.19): one per payroll line once it is paid, numbered in sequence. ELECTRONIC
+    receipts follow the transfers the payment module records as paid (settled); MANUAL ones are payments made outside
+    the electronic lists (committee members, service providers, households without an account) recorded by TMU."""
+    ELECTRONIC, MANUAL = "ELECTRONIC", "MANUAL"
+    number = models.CharField(max_length=32, unique=True)
+    batch = models.ForeignKey(PwpPayrollBatch, on_delete=models.PROTECT, related_name="receipts")
+    benefit = models.OneToOneField("payroll.BenefitConsumption", on_delete=models.PROTECT, related_name="pwp_receipt")
+    paa = models.ForeignKey("location.Location", on_delete=models.PROTECT, related_name="+", null=True, blank=True)
+    method = models.CharField(max_length=12, default=ELECTRONIC)
+    payee = models.CharField(max_length=255)
+    payee_type = models.CharField(max_length=16)
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+    paid_at = models.DateTimeField()
+    reference = models.CharField(max_length=100, blank=True, default="")
+    account = models.CharField(max_length=64, blank=True, default="")  # masked
+    channel = models.CharField(max_length=100, blank=True, default="")  # FSP, or cash / cheque for a manual payment
+    paylist_item = models.UUIDField(null=True, blank=True)
+    details = models.JSONField(default=dict, blank=True)  # household, days, period, places, programme
 
 
 # --- Community Management Committees and Local Service Providers (SRS FR 3.1.5, 3.1.9-3.1.13) ---

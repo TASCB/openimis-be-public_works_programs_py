@@ -13,7 +13,7 @@ from location.test_helpers import create_test_village
 from payroll.models import BenefitConsumption, Payroll
 from public_works_programs.workflow import execute, pmt_eligible
 from public_works_programs.workflow_models import (PwpProgramme, PwpWageSettings, PwpWorkingDaySettings, PwpHousehold, PwpSpd,
-    PwpMuster, PwpDailyAttendance, PwpParticipantList, PwpParticipant, PwpSector)
+    PwpMuster, PwpDailyAttendance, PwpParticipantList, PwpParticipant, PwpSector, PwpPayrollBatch)
 from public_works_programs.schema import Query, Mutation
 from public_works_programs.apps import PublicWorksProgramsConfig
 
@@ -235,7 +235,9 @@ class PwpWorkflowTest(TestCase):
             self.attendance(muster)
         with patch.object(PayrollService, "create_accept_payroll_task") as task:
             result = self.month_payroll()
-            task.assert_called_once()
+            # acceptance waits for the PAA reviews and electronic payment lists (test_pwp_payments)
+            task.assert_not_called()
+        self.assertEqual(PwpPayrollBatch.objects.get(payroll_id=result["payroll_id"]).status, "PAA_REVIEW")
         with self.assertRaisesMessage(ValidationError, "already exists"):
             self.month_payroll()
         payroll = Payroll.objects.get(pk=result["payroll_id"])

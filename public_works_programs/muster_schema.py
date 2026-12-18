@@ -4,6 +4,8 @@ import datetime
 import graphene
 from django.db.models import Count, Q
 from graphene.types.generic import GenericScalar
+
+from .payments import payment_stage
 from individual.models import Group
 
 from .apps import PublicWorksProgramsConfig as Config
@@ -132,7 +134,8 @@ class PwpMusterQuery(graphene.ObjectType):
             period["payroll"] = None if batch is None else {
                 "id": str(batch.payroll_id), "name": batch.payroll.name, "status": str(batch.payroll.status),
                 "households": batch.households, "present_days": batch.present_days, "amount": str(batch.amount),
-                "generated_by": _user_name(batch.created_by), "generated_at": batch.created_at.isoformat()}
+                "generated_by": _user_name(batch.created_by), "generated_at": batch.created_at.isoformat(),
+                "batch_id": str(batch.pk), "batch_status": batch.status, "stage": payment_stage(batch)}
             rows.append(period)
         rows.sort(key=lambda row: (-row["year"], -row["month"], row["programme"]["code"]))
         return {"periods": rows, "can_generate": user.has_perms(Config.gql_pwp_payroll_perms)}

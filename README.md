@@ -167,3 +167,49 @@ to the user's area.
 
 Payment reports count the approved muster rolls of the month, at each roll's own rates. Households are paid through
 their primary recipient, or their head when there is none, as the payroll does.
+
+## Paying a payroll (CS-PW SRS FR 3.1.14, 3.1.17–3.1.19)
+
+`generate_month_payroll` (FR 3.1.13) no longer sends the payroll straight to acceptance. Each line records in
+`json_ext` the PAA it is paid from (`paa_id`, where most of it was earned) and what was earned in each PAA
+(`paa_amounts`). The payroll then goes through these stages, held in `PwpPayrollBatch.status`:
+
+| Status | What happens | Who | Action (`executePwp`) |
+|--------|--------------|-----|------------------------|
+| `PAA_REVIEW` | One `PwpPayrollReview` per PAA, for the lines paid from it, on flow `PWP_PAYROLL_APPROVAL` (step PAA, right 215010). The person who generated the payroll cannot sign. | PAA | `review_payroll_share` |
+| `RETURNED` | A PAA returned its share or its list. TMU sends a share again, prepares a list again, or withdraws the payroll. | TMU | `resend_payroll_share`, `prepare_epayment_lists`, `withdraw_month_payroll` |
+| `EPAYMENT` | Every PAA approved its share. TMU prepares one `PwpEpaymentList` per PAA: each line with the account `tasaf_payment` would pay it to. | TMU | `prepare_epayment_lists` |
+| `EPAYMENT_REVIEW` | Each list is on flow `PWP_EPAYMENT_APPROVAL`: PAA review (215010), then PAA approval (215047) by a different officer. | PAA | `review_epayment_list` |
+| `ACCEPTANCE` | Every list approved: openIMIS's payroll acceptance task is created, once. Once accepted (`APPROVE_FOR_PAYMENT`), the payroll is in its payment cycle's window and `tasaf_payment` pays it. | — | — |
+
+Withdrawing (any status before `ACCEPTANCE`, with a reason) cancels the open reviews, soft-deletes the lines and the
+payroll, deletes the batch and releases its muster rolls, so the month can be corrected and generated again.
+
+`tasaf_payment` is reused, never changed. Its `eligible_accounts`, `accounts_of`, `benefits_on_a_paylist` and `mask`
+decide and show accounts. Its settled `PaylistItem`s (`PROCESSED`) give the ELECTRONIC receipts. Without the module,
+every line counts as one without an account.
+
+`PwpPaymentReceipt` is a payment receipt note, numbered `PWP-RN-<year>-<000001>`, one per line:
+- ELECTRONIC: issued when the payroll is read, for each transfer `tasaf_payment` has settled. This is idempotent.
+- MANUAL: `record_manual_payments` (right 215048) records lines paid outside the electronic lists: committee members
+  and service providers, households without an eligible account, and transfers returned unapplied. Each needs a
+  channel (`Cash`, `Cheque`, `Bank transfer`, `Mobile money`), a reference and a date that is not in the future. The
+  line is set `RECONCILED`. A line on a live electronic list cannot be recorded by hand.
+
+Queries:
+- `pwpPayroll(batchId)`: stage, PAA reviews and lists with their review steps, payment progress, history and the
+  user's permissions.
+- `pwpPayrollLines(batchId, paaId, payeeType, state, search, first, offset)`: `state` is `PAID`, `TO_RECORD` or
+  `ELECTRONIC`.
+- `pwpEpaymentList(id)`: a list with its lines.
+- `pwpPaymentReceipts(batchId, paaId, ids, first, offset)`.
+- `pwpPayrollPeriods` now gives each generated payroll its `batch_id`, `batch_status` and `stage`.
+
+Scope: TMU (right 215012) sees every PAA of the payroll. Anyone else sees the PAAs in their area, and only those
+PAAs' lines, totals and receipts. A payroll generated before migration 0033 has no PAA reviews and no PAA on its
+lines: TMU sees it whole, others do not see its lines. The Hub lists payroll shares and lists awaiting the user's
+signature, returned payrolls, lists to prepare and payments to record.
+
+Rights: 215047 `gql_pwp_epayment_approve_perms` approves electronic lists, and 215048 `gql_pwp_payment_record_perms`
+records payments. Administrators grant them to roles. Migration 0033 adds the models, sets existing batches to
+`ACCEPTANCE` and seeds both flows.
