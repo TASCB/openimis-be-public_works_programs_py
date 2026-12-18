@@ -90,7 +90,7 @@ def report_xlsx(request, code):
     def sheet(ws, title, columns, rows, totals=None):
         ws.append([title])
         ws["A1"].font = Font(bold=True, size=13)
-        ws.append([f"{report['srs']} · " + ", ".join(f"{k}={v}" for k, v in report["filters"].items())])
+        ws.append([", ".join(f"{k}={v}" for k, v in report["filters"].items())])  # the filters used
         ws.append([])
         ws.append([c["label"] for c in columns])
         for cell in ws[4]:
