@@ -1,6 +1,7 @@
 """Paying a month's payroll (SRS FR 3.1.14-3.1.19): PAA review of each share, the PAAs' electronic payment lists,
 acceptance, payment recorded by the payment module or by hand, and numbered payment receipt notes."""
 import datetime
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -164,8 +165,9 @@ class PwpPaymentsTest(TestCase):
         with self.assertRaisesMessage(ValidationError, "already paid"):
             execute(self.tmu, "record_manual_payments", data)
         payroll = self.query('query($id: UUID!) { pwpPayroll(batchId: $id) }', id=str(batch.pk))["pwpPayroll"]
-        self.assertEqual((payroll["stage"], payroll["receipts"], payroll["progress"]["paid_manual"]["lines"]),
-                         ("PAID", 1, 1))
+        progress = payroll["progress"]
+        self.assertEqual((payroll["stage"], payroll["receipts"], progress["states"]["PAID"]["lines"]), ("PAID", 1, 1))
+        self.assertEqual((Decimal(progress["paid_manual"]), Decimal(progress["outstanding"])), (3000, 0))
         receipts = self.query('query($id: UUID!) { pwpPaymentReceipts(batchId: $id) }', id=str(batch.pk))
         self.assertEqual(receipts["pwpPaymentReceipts"]["receipts"][0]["number"], number)
 
@@ -191,7 +193,7 @@ class PwpPaymentsTest(TestCase):
         receipt = PwpPaymentReceipt.objects.get()
         self.assertEqual((receipt.method, receipt.amount, receipt.reference, receipt.channel, receipt.account),
                          ("ELECTRONIC", 2900, "MUSE-1", "M-Pesa", "*********678"))  # the number as stored: 255712345678
-        with self.assertRaisesMessage(ValidationError, "electronic payment list"):
+        with self.assertRaisesMessage(ValidationError, "already paid"):
             execute(self.tmu, "record_manual_payments", {"id": batch.pk, "benefit_ids": [str(line.pk)],
                                                          "channel": "Cash", "reference": "V-2",
                                                          "paid_on": str(today())})

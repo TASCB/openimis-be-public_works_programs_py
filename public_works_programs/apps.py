@@ -61,6 +61,23 @@ DEFAULT_CONFIG = {
     # outside the electronic lists (committee members, service providers, households without an account)
     "gql_pwp_epayment_approve_perms": ["215047"],
     "gql_pwp_payment_record_perms": ["215048"],
+    # Reconciliation (SRS FR 3.1.20, 3.1.21): seeing it (the payroll's reconciliation and the subproject payment
+    # reconciliation report), and recording unpaid and underpaid cases; their review is the PWP_PAYMENT_CASE_APPROVAL
+    # flow (PAA 215010, then TMU 215011, by default)
+    "gql_pwp_reconciliation_perms": ["215049"],
+    "gql_pwp_payment_case_perms": ["215050"],
+    # why a payee was not paid, or paid less: [code, label]; codes already used on recorded cases must stay
+    "pwp_payment_case_reasons": [
+        ["ABSENT", "Payee absent at payment"],
+        ["DECEASED", "Payee deceased"],
+        ["NOT_FOUND", "Payee not found"],
+        ["REFUSED", "Payment refused"],
+        ["WRONG_ACCOUNT", "Wrong or closed account"],
+        ["INSUFFICIENT_FUNDS", "Not enough funds at the pay point"],
+        ["PROVIDER_SHORT", "Provider paid less than due"],
+        ["WRONG_AMOUNT", "Wrong amount paid"],
+        ["OTHER", "Other (explain)"],
+    ],
     # LSP accounts: record beneficiary attendance, only on the subprojects the LSP is assigned to
     "gql_pwp_lsp_capture_perms": ["215014"],
     # Subproject progress (SRS FR 3.1.22-3.1.24): photos and data sheet updates (PSSNC, PSSNA, TMO)
@@ -125,6 +142,9 @@ class PublicWorksProgramsConfig(AppConfig):
     gql_pwp_lsp_register_perms = None
     gql_pwp_epayment_approve_perms = None
     gql_pwp_payment_record_perms = None
+    gql_pwp_reconciliation_perms = None
+    gql_pwp_payment_case_perms = None
+    pwp_payment_case_reasons = None
     gql_pwp_lsp_capture_perms = None
     gql_pwp_progress_perms = None
     gql_pwp_completion_perms = None

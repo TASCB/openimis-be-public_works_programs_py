@@ -67,6 +67,12 @@ class PwpHubQuery(graphene.ObjectType):
         add("epayment_lists", batches.filter(status=PwpPayrollBatch.EPAYMENT).count(),
             "Payrolls approved by every PAA: prepare the electronic payment lists",
             {"page": "payrolls", "filter": "EPAYMENT"}, rights["payroll"])
+        add("review_payment_cases", mine.get("case", 0), "Unpaid and underpaid payments awaiting your review",
+            {"page": "payrolls", "filter": "CASES"})
+        from .workflow_models import PwpPaymentCase
+        add("returned_payment_cases", PwpPaymentCase.objects.filter(batch__in=batches, created_by=user,
+                                                                    status=PwpPaymentCase.RETURNED).count(),
+            "Your unpaid and underpaid payments returned for correction", {"page": "payrolls", "filter": "CASES"})
         add("record_payments", batches.filter(status=PwpPayrollBatch.ACCEPTANCE,
                                               payroll__status="APPROVE_FOR_PAYMENT").count(),
             "Payrolls being paid: record payments made outside the electronic lists",

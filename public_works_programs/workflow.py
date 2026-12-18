@@ -790,6 +790,10 @@ def execute(user, action, data):
     if action in payments.ACTIONS:
         require(user, payments.ACTIONS[action])
         return payments.execute(user, action, data)
+    from . import reconciliation
+    if action in reconciliation.ACTIONS:
+        require(user, reconciliation.ACTIONS[action])
+        return reconciliation.execute(user, action, data)
     if action not in permissions:
         raise ValidationError("Unknown PWP action.")
     if action != "save_attendance":

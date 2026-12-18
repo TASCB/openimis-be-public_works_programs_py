@@ -14,7 +14,7 @@ class PwpReportQuery(graphene.ObjectType):
 
     def resolve_pwp_reports(self, info):
         require(info.context.user, "gql_pwp_report_perms")
-        return {"reports": reports.catalogue()}
+        return {"reports": reports.catalogue(info.context.user)}
 
     def resolve_pwp_report(self, info, code, filters=None):
         user = info.context.user

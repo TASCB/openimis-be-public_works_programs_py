@@ -369,13 +369,16 @@ class PwpEpaymentList(PwpRecord):
 
 
 class PwpPaymentReceipt(PwpRecord):
-    """A payment receipt note (SRS FR 3.1.19): one per payroll line once it is paid, numbered in sequence. ELECTRONIC
-    receipts follow the transfers the payment module records as paid (settled); MANUAL ones are payments made outside
-    the electronic lists (committee members, service providers, households without an account) recorded by TMU."""
+    """A payment receipt note (SRS FR 3.1.19), numbered in sequence: one for each payment of a payroll line. ELECTRONIC
+    receipts follow the transfers the payment module records as paid (settled), one per transfer; MANUAL ones are
+    payments made outside the electronic lists (committee members, service providers, households without an account),
+    recorded by TMU. A line paid in parts (underpaid, then its balance) has a receipt for each part. `covers` is how
+    much of the line's amount due the payment settles: the line's amount for a transfer (the provider's charge is not
+    a shortfall), the amount paid for a payment by hand."""
     ELECTRONIC, MANUAL = "ELECTRONIC", "MANUAL"
     number = models.CharField(max_length=32, unique=True)
     batch = models.ForeignKey(PwpPayrollBatch, on_delete=models.PROTECT, related_name="receipts")
-    benefit = models.OneToOneField("payroll.BenefitConsumption", on_delete=models.PROTECT, related_name="pwp_receipt")
+    benefit = models.ForeignKey("payroll.BenefitConsumption", on_delete=models.PROTECT, related_name="pwp_receipts")
     paa = models.ForeignKey("location.Location", on_delete=models.PROTECT, related_name="+", null=True, blank=True)
     method = models.CharField(max_length=12, default=ELECTRONIC)
     payee = models.CharField(max_length=255)
@@ -385,8 +388,46 @@ class PwpPaymentReceipt(PwpRecord):
     reference = models.CharField(max_length=100, blank=True, default="")
     account = models.CharField(max_length=64, blank=True, default="")  # masked
     channel = models.CharField(max_length=100, blank=True, default="")  # FSP, or cash / cheque for a manual payment
-    paylist_item = models.UUIDField(null=True, blank=True)
+    paylist_item = models.UUIDField(null=True, blank=True, unique=True)  # one receipt per settled transfer
+    covers = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     details = models.JSONField(default=dict, blank=True)  # household, days, period, places, programme
+
+
+class PwpPaymentCase(PwpRecord):
+    """An unpaid or underpaid payroll line (SRS FR 3.1.20), recorded with its reason and reviewed on the
+    PWP_PAYMENT_CASE_APPROVAL flow before it counts in the reconciliation.
+
+    UNPAID: the payee was not paid (nothing paid on the line, and it is on no electronic list awaiting payment).
+    UNDERPAID: the payee got `amount_paid`, less than due. Either the line had not been paid (`paid_before` false:
+    a part payment by hand, with its reference and date, which gets its receipt once approved) or it had been
+    recorded paid, electronically or by hand (`paid_before` true: the payee says or the provider reports they got
+    less; the shortfall is deducted from what the receipts cover).
+    Once approved, the case stands until the line's balance is paid by hand (`record_manual_payments`), which resolves
+    it. The maker may cancel it while it is under review or returned, and correct and resubmit it when returned."""
+    UNPAID, UNDERPAID = "UNPAID", "UNDERPAID"
+    IN_REVIEW, APPROVED, RETURNED, CANCELLED, RESOLVED = "IN_REVIEW", "APPROVED", "RETURNED", "CANCELLED", "RESOLVED"
+    OPEN = (IN_REVIEW, RETURNED, APPROVED)  # at most one per line
+    batch = models.ForeignKey(PwpPayrollBatch, on_delete=models.PROTECT, related_name="payment_cases")
+    benefit = models.ForeignKey("payroll.BenefitConsumption", on_delete=models.PROTECT, related_name="pwp_payment_cases")
+    paa = models.ForeignKey("location.Location", on_delete=models.PROTECT, related_name="+", null=True, blank=True)
+    kind = models.CharField(max_length=12)
+    status = models.CharField(max_length=24, default=IN_REVIEW)
+    approval_request = models.UUIDField(null=True, blank=True)
+    amount_due = models.DecimalField(max_digits=18, decimal_places=2)
+    amount_paid = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    shortfall = models.DecimalField(max_digits=18, decimal_places=2)
+    paid_before = models.BooleanField(default=False)
+    reason = models.CharField(max_length=32)
+    note = models.TextField(blank=True, default="")
+    reference = models.CharField(max_length=100, blank=True, default="")
+    paid_on = models.DateField(null=True, blank=True)
+    channel = models.CharField(max_length=100, blank=True, default="")
+    receipt = models.ForeignKey(PwpPaymentReceipt, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["benefit"], condition=models.Q(status__in=("IN_REVIEW", "RETURNED", "APPROVED")),
+                                               name="pwp_one_open_payment_case_per_line")]
 
 
 # --- Community Management Committees and Local Service Providers (SRS FR 3.1.5, 3.1.9-3.1.13) ---

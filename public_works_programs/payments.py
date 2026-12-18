@@ -313,8 +313,8 @@ def payment_stage(batch):
         return "REJECTED"
     if status == "PENDING_APPROVAL":
         return "ACCEPTANCE"
-    from payroll.models import BenefitConsumptionStatus
-    if status == "RECONCILED" or not batch_benefits(batch).exclude(status=BenefitConsumptionStatus.RECONCILED).exists():
+    from .reconciliation import accounts
+    if status == "RECONCILED" or all(row["outstanding"] <= 0 for row in accounts(batch).values()):
         return "PAID"
     return "PAYMENT"
 
@@ -348,8 +348,9 @@ def _issue(user, batch, benefit, **fields):
                     payee=_name(benefit.individual), payee_type=ext.get("payee_type", "BENEFICIARY"),
                     details=details, **fields)
         except IntegrityError:
-            if PwpPaymentReceipt.objects.filter(benefit=benefit).exists():
-                return PwpPaymentReceipt.objects.get(benefit=benefit)
+            # the same transfer receipted meanwhile (another reader of the payroll): keep that one
+            if fields.get("paylist_item") and PwpPaymentReceipt.objects.filter(paylist_item=fields["paylist_item"]).exists():
+                return PwpPaymentReceipt.objects.get(paylist_item=fields["paylist_item"])
             if attempt == 4:
                 raise
     return None
@@ -363,7 +364,8 @@ def sync_receipts(batch, user=None):
     benefits = batch_benefits(batch)
     items = module["items"].objects.filter(
         benefit_consumption__in=benefits, status=module["status"].PROCESSED, is_deleted=False,
-        paylist__is_deleted=False).exclude(benefit_consumption__pwp_receipt__isnull=False).select_related(
+        paylist__is_deleted=False).exclude(
+        pk__in=PwpPaymentReceipt.objects.filter(paylist_item__isnull=False).values("paylist_item")).select_related(
         "payment_account", "benefit_consumption__individual")
     made = 0
     for item in items:
@@ -372,15 +374,19 @@ def sync_receipts(batch, user=None):
                amount=item.net_amount if item.net_amount is not None else item.amount, paid_at=paid_at,
                reference=item.muse_reference or item.end_to_end_id or "",
                account=module["mask"](item.payment_account.account_number) if item.payment_account_id else "",
-               channel=item.payment_account.fsp_name if item.payment_account_id else "", paylist_item=item.pk)
+               channel=item.payment_account.fsp_name if item.payment_account_id else "", paylist_item=item.pk,
+               covers=item.benefit_consumption.amount)  # the provider's charge is not a shortfall
         made += 1
     return made
 
 
 def record_manual_payments(user, data):
     """Lines paid outside the electronic lists (no eligible account, a committee member or service provider, or a
-    transfer the payment module reports unapplied): TMU records how and when each was paid, and gets its receipt."""
+    transfer the payment module reports unapplied), or the balance of an underpaid line: TMU records how and when each
+    was paid, and gets its receipt. Each line is paid what is outstanding on it (FR 3.1.20); approved unpaid and
+    underpaid cases on it are resolved."""
     from payroll.models import BenefitConsumptionStatus
+    from . import reconciliation
     batch = _batch(user, data["id"])
     if payment_stage(batch) not in ("PAYMENT", "PAID"):
         raise ValidationError("Payments are recorded once the payroll is accepted for payment.")
@@ -402,22 +408,26 @@ def record_manual_payments(user, data):
     benefits = list(batch_benefits(batch).filter(pk__in=ids).select_for_update(of=("self",)).select_related("individual"))
     if len(benefits) != len(set(ids)):
         raise ValidationError("Some lines are not in this payroll.")
-    module = _payment_module()
-    live = set(map(str, module["live"]().filter(benefit_consumption_id__in=ids).values_list(
-        "benefit_consumption_id", flat=True))) if module else set()
+    lines = reconciliation.accounts(batch, batch_benefits(batch).filter(pk__in=ids))
     for benefit in benefits:
-        if benefit.status == BenefitConsumptionStatus.RECONCILED:
+        account = lines[benefit.pk]
+        if account["outstanding"] <= 0:
             raise ValidationError(f"{_name(benefit.individual)} is already paid.")
-        if str(benefit.pk) in live:
+        if account["pending_electronic"]:
             raise ValidationError(f"{_name(benefit.individual)} is on an electronic payment list; the payment module "
                                   f"records that payment.")
+        if account["state"] == "UNDER_REVIEW":
+            raise ValidationError(f"{_name(benefit.individual)} has an unpaid or underpaid case under review; it is "
+                                  f"decided first.")
     paid_at = at_noon(paid_on)
     from payroll.models import BenefitConsumption
     receipts = []
     for benefit in benefits:
+        outstanding = lines[benefit.pk]["outstanding"]
         BenefitConsumption.objects.filter(pk=benefit.pk).update(status=BenefitConsumptionStatus.RECONCILED)
-        receipts.append(_issue(user, batch, benefit, method=PwpPaymentReceipt.MANUAL, amount=benefit.amount,
-                               paid_at=paid_at, reference=reference, channel=channel))
+        receipts.append(_issue(user, batch, benefit, method=PwpPaymentReceipt.MANUAL, amount=outstanding,
+                               covers=outstanding, paid_at=paid_at, reference=reference, channel=channel))
+    reconciliation.resolve(user, [benefit.pk for benefit in benefits])
     from .workflow import event
     event(user, batch, "record_manual_payments",
           comment=f"{len(receipts)} paid by {channel.lower()} on {paid_on}, reference {reference}")

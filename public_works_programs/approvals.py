@@ -33,6 +33,7 @@ FLOWS = {
     "completion": ("PWP_COMPLETION_APPROVAL", "Public Works — subproject completion report", "PwpCompletionReport"),
     "payroll": ("PWP_PAYROLL_APPROVAL", "Public Works — PAA review of a payroll", "PwpPayrollReview"),
     "epayment": ("PWP_EPAYMENT_APPROVAL", "Public Works — PAA electronic payment list", "PwpEpaymentList"),
+    "case": ("PWP_PAYMENT_CASE_APPROVAL", "Public Works — unpaid or underpaid payment", "PwpPaymentCase"),
 }
 # Flows whose default steps are not PAA then TMU: payments are reviewed in the PAA (SRS FR 3.1.14, 3.1.18), and TMU,
 # who generated the payroll and prepared the lists, may not sign them
@@ -42,11 +43,13 @@ FLOW_DEFAULTS = {
     "epayment": {"steps": [{"code": "PAA", "label": "PAA review", "required_right": "215010"},
                            {"code": "PAA_APPROVAL", "label": "PAA approval", "required_right": "215047"}],
                  "enforce_requester_not_approver": True},
+    # an unpaid or underpaid case (SRS FR 3.1.20): PAA then TMU, as other records, never by whoever recorded it
+    "case": {"enforce_requester_not_approver": True},
 }
 DOMAIN_PREFIX = "public_works_programs."
 WHAT = {"spd": "subproject", "list": "participant list", "muster": "muster roll", "change": "change",
         "cmc": "committee", "completion": "completion report", "payroll": "payroll share",
-        "epayment": "electronic payment list"}
+        "epayment": "electronic payment list", "case": "unpaid or underpaid case"}
 
 
 def kind_of(obj):
@@ -79,6 +82,11 @@ def _summary(obj):
         return {"what": "Community management committee", "name": obj.name, "subproject": obj.spd.name}
     if kind == "completion":
         return {"what": "Subproject completion report", "name": obj.spd.name, "outcome": obj.outcome}
+    if kind == "case":
+        batch = obj.batch
+        return {"what": "Unpaid payment" if obj.kind == "UNPAID" else "Underpaid payment",
+                "name": f"{batch.programme.code} {batch.year}-{batch.month:02d} · {obj.benefit.code}",
+                "shortfall": str(obj.shortfall), "reason": obj.reason}
     if kind in ("payroll", "epayment"):
         batch = obj.batch
         return {"what": "PAA payroll review" if kind == "payroll" else "PAA electronic payment list",
@@ -206,7 +214,7 @@ def sync(model, pk):
     target = {"PENDING": IN_REVIEW, "APPROVED": "APPROVED", "RETURNED": "RETURNED", "REJECTED": "RETURNED"}.get(request.status)
     if target is None or obj.status == target:
         return obj
-    if obj.status == "WITHDRAWN":
+    if obj.status in ("WITHDRAWN", "CANCELLED", "RESOLVED"):  # closed on the Public Works side
         return obj
     previous = obj.status
     if target == "APPROVED" and kind_of(obj) == "completion":
@@ -234,6 +242,9 @@ def sync(model, pk):
     if kind_of(obj) in ("payroll", "epayment"):
         from .payments import after_review
         after_review(obj)
+    if kind_of(obj) == "case":
+        from .reconciliation import after_case_review
+        after_case_review(obj)
     return obj
 
 

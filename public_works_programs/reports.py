@@ -598,17 +598,35 @@ REPORTS = OrderedDict([
     ("MONTHLY_PAYMENTS", ("Monthly payment report", "FR 3.1.16", monthly_payments, True)),
     ("COMPLETION", ("Completed and uncompleted subprojects by sector", "RPT-10", completion_by_sector, False)),
     ("CERTIFICATES", ("Completion certificates by PAA", "RPT-11", certificates, False)),
+    ("SUBPROJECT_RECONCILIATION", ("Subproject payment reconciliation", "FR 3.1.21",
+                                   lambda user, filters: _reconciliation().subproject_reconciliation(user, filters), True)),
 ])
+# reports that need a right besides the reports right
+REPORT_RIGHTS = {"SUBPROJECT_RECONCILIATION": "gql_pwp_reconciliation_perms"}
 
 
-def catalogue():
+def _reconciliation():
+    from . import reconciliation
+    return reconciliation
+
+
+def allowed(user, code):
+    from .apps import PublicWorksProgramsConfig as Config
+    key = REPORT_RIGHTS.get(code)
+    return key is None or user.has_perms(getattr(Config, key) or [])
+
+
+def catalogue(user=None):
     return [{"code": code, "title": title, "srs": srs, "needs_month": month}
-            for code, (title, srs, _, month) in REPORTS.items()]
+            for code, (title, srs, _, month) in REPORTS.items() if user is None or allowed(user, code)]
 
 
 def run(user, code, filters=None):
     if code not in REPORTS:
         raise ValidationError("Unknown report.")
+    if not allowed(user, code):
+        from django.core.exceptions import PermissionDenied
+        raise PermissionDenied("You do not have permission for this report.")
     filters = {key: value for key, value in (filters or {}).items() if value not in (None, "")}
     title, srs, function, _ = REPORTS[code]
     result = function(user, filters)

@@ -213,3 +213,40 @@ signature, returned payrolls, lists to prepare and payments to record.
 Rights: 215047 `gql_pwp_epayment_approve_perms` approves electronic lists, and 215048 `gql_pwp_payment_record_perms`
 records payments. Administrators grant them to roles. Migration 0033 adds the models, sets existing batches to
 `ACCEPTANCE` and seeds both flows.
+
+## Payment reconciliation (CS-PW SRS FR 3.1.20, 3.1.21)
+
+`reconciliation.py` reconciles each line of an accepted payroll. **Due** is the line's amount. **Paid** is what its
+receipts cover (`PwpPaymentReceipt.covers`: a settled transfer covers the whole line, because the provider's charge is
+not a shortfall; a payment by hand covers what was paid), less the shortfall of any approved underpaid case on a line
+recorded paid. **Outstanding** is due minus paid. Every line has one state: `PAID`, `UNDERPAID`, `UNPAID`,
+`UNDER_REVIEW`, `ELECTRONIC` (on a live list, not reported yet), `RETURNED` (unapplied by the provider), `OUTSTANDING`
+or `NOT_ACCEPTED`. The payroll page's Payment tab, the Reconciliation tab, the payroll totals and the report all use
+these same figures.
+
+- **Unpaid and underpaid cases** (`PwpPaymentCase`; right 215050 `gql_pwp_payment_case_perms`):
+  - `record_payment_case` records a line as `UNPAID` (nothing received; only on a line not recorded paid) or
+    `UNDERPAID`, with a reason from `pwp_payment_case_reasons` (`OTHER` needs a note).
+  - On a line recorded paid, an underpaid case gives what the payee actually received (`paid_before`).
+  - Otherwise an underpaid case is a part payment by hand, with channel, reference and date; it gets a manual receipt
+    for that amount once approved.
+  - A line has at most one open case (database constraint). A line on a live electronic list cannot have a case until
+    the payment module reports on it.
+- **Review:** cases go through the approval engine, flow `PWP_PAYMENT_CASE_APPROVAL`: PAA review (215010), then TMU
+  review (215011), with requester ≠ approver.
+  - `review_payment_case` needs right 215049 `gql_pwp_reconciliation_perms`.
+  - A returned case is corrected and sent again by its maker (`resubmit_payment_case`).
+  - The maker can cancel a case that is in review or returned (`cancel_payment_case`), giving a reason.
+- **Paying the balance:** `record_manual_payments` now pays each line's outstanding amount.
+  - That covers lines never paid, and the balance of an approved underpaid case, even on a line paid electronically.
+  - It refuses lines with a case under review or on a live electronic list.
+  - It resolves the line's approved cases (`RESOLVED`).
+- **Report (FR 3.1.21):** `SUBPROJECT_RECONCILIATION` (Reports, needs 215049 as well as 215001), for a month.
+  - It gives each subproject's due, paid electronically, paid by hand, underpaid, unpaid, under review, awaiting payment
+    and outstanding amounts, with a summary of cases by reason.
+  - A line earned on several subprojects is split by what was earned on each muster roll.
+- **Migration 0034:**
+  - A receipt now belongs to a line by foreign key, so a line can have several receipts; an electronic receipt stays
+    unique per paylist item.
+  - Existing receipts get `covers` filled in.
+  - The new case flow is seeded.
