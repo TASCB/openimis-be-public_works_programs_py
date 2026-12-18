@@ -24,7 +24,9 @@ MAX_REGISTERED_HOUSEHOLDS = 75_000
 
 
 def require(user, key):
-    if not user or not user.is_authenticated or not user.has_perms(getattr(Config, key)):
+    """`key` is one Config rights setting, or a tuple of them of which any one is enough."""
+    keys = key if isinstance(key, tuple) else (key,)
+    if not user or not user.is_authenticated or not any(user.has_perms(getattr(Config, name)) for name in keys):
         raise PermissionDenied("You do not have permission for this PWP operation.")
 
 
@@ -756,15 +758,15 @@ def execute(user, action, data):
         "submit_programme_locations": "gql_pwp_location_submit_perms",
         "withdraw_programme_locations": "gql_pwp_location_submit_perms",
         "review_programme_locations": "gql_pwp_location_approve_perms",
-        "capture_spd": "gql_pwp_capture_perms", "resubmit_spd": "gql_pwp_capture_perms",
-        "update_spd": "gql_pwp_capture_perms", "delete_spd": "gql_pwp_capture_perms",
+        "capture_spd": "gql_pwp_spd_capture_perms", "delete_spd": "gql_pwp_spd_capture_perms",
+        "update_spd": "gql_pwp_spd_update_perms", "resubmit_spd": "gql_pwp_spd_update_perms",
         "create_muster": "gql_pwp_capture_perms", "save_attendance": "gql_pwp_capture_perms",
         "submit_muster": "gql_pwp_capture_perms", "generate_month_payroll": "gql_pwp_payroll_perms",
         # reviews: who signs each step is the approval flow's business (approvals.py), checked by the engine
-        "review_spd": "gql_work_attendance_search_perms", "review_participants": "gql_work_attendance_search_perms",
+        "review_spd": "gql_pwp_spd_search_perms", "review_participants": "gql_work_attendance_search_perms",
         "review_muster": "gql_work_attendance_search_perms",
         "review_participant_change": "gql_work_attendance_search_perms",
-        "paa_spd": "gql_work_attendance_search_perms", "tmu_spd": "gql_work_attendance_search_perms",
+        "paa_spd": "gql_pwp_spd_search_perms", "tmu_spd": "gql_pwp_spd_search_perms",
         "paa_muster": "gql_work_attendance_search_perms", "tmu_muster": "gql_work_attendance_search_perms",
         "save_participants": "gql_pwp_capture_perms", "submit_participants": "gql_pwp_capture_perms",
         "raise_participant_change": "gql_pwp_capture_perms", "withdraw_participant_change": "gql_pwp_capture_perms",

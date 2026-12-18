@@ -19,8 +19,9 @@ from django.core.files.storage import default_storage
 
 from .workflow_models import PwpSpd
 
-CAPTURE = "gql_pwp_capture_perms"
-ACTIONS = {"upload_spd_attachment": CAPTURE, "remove_spd_attachment": CAPTURE}
+# attachments belong to the data sheet: whoever may capture or edit one may attach files to it
+SHEET = ("gql_pwp_spd_capture_perms", "gql_pwp_spd_update_perms")
+ACTIONS = {"upload_spd_attachment": SHEET, "remove_spd_attachment": SHEET}
 
 PDF, DOC, DOCX = "application/pdf", "application/msword", \
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"

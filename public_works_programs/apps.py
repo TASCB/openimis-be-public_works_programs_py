@@ -47,8 +47,15 @@ DEFAULT_CONFIG = {
     # Programme operating locations, maker-checker: one user proposes, another approves or returns
     "gql_pwp_location_submit_perms": ["215007"],
     "gql_pwp_location_approve_perms": ["215008"],
-    # CMCs and LSPs: registering them and their attendance (PAA data entry clerk)
-    "gql_pwp_cmc_lsp_manage_perms": ["215018"],
+    # Subprojects (SRS FR 3.1.6-3.1.8): each its own right, so a role can be given any one of them
+    "gql_pwp_spd_search_perms": ["215040"],  # see the subproject list and open a subproject
+    "gql_pwp_spd_capture_perms": ["215041"],  # capture a new subproject data sheet (and discard a draft)
+    "gql_pwp_spd_update_perms": ["215042"],  # edit a data sheet that is in review or returned, and resubmit it
+    # CMCs and LSPs (SRS FR 3.1.5, 3.1.9): seeing their lists and registering them are separate rights
+    "gql_pwp_cmc_search_perms": ["215043"],
+    "gql_pwp_cmc_register_perms": ["215044"],  # register, edit, send for review, reopen a committee
+    "gql_pwp_lsp_search_perms": ["215045"],
+    "gql_pwp_lsp_register_perms": ["215046"],  # register, edit, deactivate, assign to and end on subprojects
     # LSP accounts: record beneficiary attendance, only on the subprojects the LSP is assigned to
     "gql_pwp_lsp_capture_perms": ["215014"],
     # Subproject progress (SRS FR 3.1.22-3.1.24): photos and data sheet updates (PSSNC, PSSNA, TMO)
@@ -104,7 +111,13 @@ class PublicWorksProgramsConfig(AppConfig):
     gql_pwp_sector_approve_perms = None
     gql_pwp_location_submit_perms = None
     gql_pwp_location_approve_perms = None
-    gql_pwp_cmc_lsp_manage_perms = None
+    gql_pwp_spd_search_perms = None
+    gql_pwp_spd_capture_perms = None
+    gql_pwp_spd_update_perms = None
+    gql_pwp_cmc_search_perms = None
+    gql_pwp_cmc_register_perms = None
+    gql_pwp_lsp_search_perms = None
+    gql_pwp_lsp_register_perms = None
     gql_pwp_lsp_capture_perms = None
     gql_pwp_progress_perms = None
     gql_pwp_completion_perms = None

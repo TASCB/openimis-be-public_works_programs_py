@@ -20,14 +20,15 @@ from .apps import PublicWorksProgramsConfig as Config
 from .workflow_models import (PwpCmc, PwpCmcMember, PwpLsp, PwpLspAssignment, PwpSpd, PwpStaffAttendance,
                               PwpStaffRate, PwpMuster, PwpProgramme)
 
-MANAGE = "gql_pwp_cmc_lsp_manage_perms"
-REVIEW = "gql_work_attendance_search_perms"
+CMC = "gql_pwp_cmc_register_perms"
+LSP = "gql_pwp_lsp_register_perms"
+REVIEW = "gql_pwp_cmc_search_perms"  # who signs each review step is the approval flow's business
 SETTINGS = "gql_pwp_settings_manage_perms"
 
 ACTIONS = {
-    "save_cmc": MANAGE, "submit_cmc": MANAGE, "reopen_cmc": MANAGE,
+    "save_cmc": CMC, "submit_cmc": CMC, "reopen_cmc": CMC,
     "review_cmc": REVIEW, "paa_cmc": REVIEW, "tmu_cmc": REVIEW,
-    "save_lsp": MANAGE, "deactivate_lsp": MANAGE, "assign_lsp": MANAGE, "end_lsp_assignment": MANAGE,
+    "save_lsp": LSP, "deactivate_lsp": LSP, "assign_lsp": LSP, "end_lsp_assignment": LSP,
     "save_staff_rate": SETTINGS, "delete_staff_rate": SETTINGS,
 }
 

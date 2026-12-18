@@ -79,7 +79,7 @@ class CmcLspTest(TestCase):
         spd = Query().resolve_pwp_spd(info, spd_id=self.spd.pk)
         self.assertEqual(spd["cmc"]["name"], "Road CMC")
         self.assertEqual(spd["cmc_review"]["status"], "APPROVED")
-        self.assertIn("staff_manage", spd["permissions"])
+        self.assertIn("staff_cmc_register", spd["permissions"])
 
     def test_committees_page_lists_subprojects_still_without_one(self):
         self.prepare()
@@ -230,3 +230,4 @@ class CmcLspTest(TestCase):
         cmc.refresh_from_db()
         self.assertEqual(cmc.status, "DRAFT")
         self.assertFalse(PwpCmcMember.objects.filter(cmc=cmc, is_active=False).exists())
+

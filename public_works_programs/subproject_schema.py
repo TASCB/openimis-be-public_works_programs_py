@@ -27,7 +27,20 @@ def _permissions(user):
         "capture": "gql_pwp_capture_perms", "paa": "gql_pwp_paa_approve_perms", "tmu": "gql_pwp_tmu_approve_perms",
         "payroll": "gql_pwp_payroll_perms", "settings": "gql_pwp_settings_manage_perms",
         "progress": "gql_pwp_progress_perms", "completion": "gql_pwp_completion_perms",
-        "certificate": "gql_pwp_certificate_perms"}.items()}
+        "certificate": "gql_pwp_certificate_perms", "spd_search": "gql_pwp_spd_search_perms",
+        "spd_capture": "gql_pwp_spd_capture_perms", "spd_update": "gql_pwp_spd_update_perms"}.items()}
+
+
+# pwpSpds also lists the programmes for the capture, committee and report pages: whoever opens one of those gets
+# the programmes, and only the subproject search right adds the subprojects themselves
+SPD_LIST_USERS = ("gql_pwp_spd_search_perms", "gql_pwp_spd_capture_perms", "gql_pwp_spd_update_perms",
+                  "gql_pwp_cmc_search_perms", "gql_pwp_report_perms")
+
+
+# one subproject opens for those who browse subprojects, and for those whose work is on its page: editing the data
+# sheet, registering its committee, assigning its LSPs, or seeing the committee from the Committees page
+SPD_OPENERS = ("gql_pwp_spd_search_perms", "gql_pwp_spd_update_perms", "gql_pwp_cmc_search_perms",
+               "gql_pwp_cmc_register_perms", "gql_pwp_lsp_register_perms")
 
 
 def _step(spd, participant_status, musters):
@@ -186,9 +199,11 @@ class PwpSubprojectQuery(graphene.ObjectType):
     def resolve_pwp_spds(self, info, programme_id=None, search=None, status=None, sector_id=None, first=None,
                          offset=None, implementation=None):
         user = info.context.user
-        require(user, "gql_work_attendance_search_perms")
+        require(user, SPD_LIST_USERS)
         first, offset = _page(first, offset)
         spds = scoped(PwpSpd.objects.filter(programme__is_active=True), user)
+        if not user.has_perms(Config.gql_pwp_spd_search_perms):
+            spds = spds.none()
         if programme_id:
             spds = spds.filter(programme_id=programme_id)
         if search:
@@ -223,7 +238,7 @@ class PwpSubprojectQuery(graphene.ObjectType):
 
     def resolve_pwp_spd(self, info, spd_id):
         user = info.context.user
-        require(user, "gql_work_attendance_search_perms")
+        require(user, SPD_OPENERS)
         spd = _with_counts(scoped(PwpSpd.objects.all(), user)).get(pk=spd_id)
         result = _spd_row(spd)
         result.update(description=spd.description, details=spd.details, sheet=spd_sheet.sheet_of(spd),
@@ -234,9 +249,10 @@ class PwpSubprojectQuery(graphene.ObjectType):
         result["programme"].update(paas=[location_label(paa) for paa in operating_locations(spd.programme)],
                                    start_date=str(spd.programme.start_date), end_date=str(spd.programme.end_date))
         participant_list = PwpParticipantList.objects.filter(spd=spd).first()
-        can_change = result["permissions"]["capture"] and spd.status != "APPROVED"
-        result["editable"] = can_change
-        result["deletable"] = can_change and participant_list is None and not spd.musters.exists()
+        open_sheet = spd.status != "APPROVED"
+        result["editable"] = result["permissions"]["spd_update"] and open_sheet
+        result["deletable"] = (result["permissions"]["spd_capture"] and open_sheet and participant_list is None
+                               and not spd.musters.exists())
         households = []
         if participant_list:
             participants = list(participant_list.participants.select_related(
@@ -295,8 +311,11 @@ class PwpSubprojectQuery(graphene.ObjectType):
             names[muster.pk] = f"Muster roll {muster.year}-{muster.month:02d}"
         from .cmc_lsp_schema import staff_for_spd, _permissions as staff_permissions
         staff = staff_for_spd(spd)
-        result.update(staff)
-        result["permissions"].update({f"staff_{key}": value for key, value in staff_permissions(user).items()})
+        rights = staff_permissions(user)
+        # the committee and the LSPs are shown only to those who may see or register them
+        result.update(cmc=staff["cmc"] if rights["cmc_search"] or rights["cmc_register"] else None,
+                      lsps=staff["lsps"] if rights["lsp_search"] or rights["lsp_register"] else [])
+        result["permissions"].update({f"staff_{key}": value for key, value in rights.items()})
         result["cmc_review"] = None
         if staff["cmc"]:
             names[UUID(staff["cmc"]["id"])] = "Committee"
@@ -364,7 +383,7 @@ class PwpSubprojectQuery(graphene.ObjectType):
 
     def resolve_pwp_spd_locations(self, info, programme_id):
         user = info.context.user
-        require(user, "gql_pwp_capture_perms")
+        require(user, ("gql_pwp_spd_capture_perms", "gql_pwp_spd_update_perms"))
         programme = programme_for(user, programme_id)
         paas = [paa.pk for paa in operating_locations(programme)]
         if not paas:

@@ -119,7 +119,7 @@ class PwpCmcLspQuery(graphene.ObjectType):
 
     def resolve_pwp_cmc(self, info, spd_id=None, cmc_id=None):
         user = info.context.user
-        require(user, "gql_work_attendance_search_perms")
+        require(user, ("gql_pwp_cmc_search_perms", "gql_pwp_cmc_register_perms"))
         query = scoped(PwpCmc.objects.select_related("spd__location__parent__parent__parent"), user, "spd__location")
         cmc = query.filter(pk=cmc_id).first() if cmc_id else query.filter(spd_id=spd_id).first()
         if cmc is None:
@@ -137,7 +137,7 @@ class PwpCmcLspQuery(graphene.ObjectType):
         """The Committees page: every committee in the user's area with what it is waiting for, or, with status
         NONE, the approved subprojects that have no committee yet. `counts` has the number in each status."""
         user = info.context.user
-        require(user, "gql_work_attendance_search_perms")
+        require(user, "gql_pwp_cmc_search_perms")
         first, offset = _page(first, offset)
         spds = scoped(PwpSpd.objects.filter(programme__is_active=True), user)
         if programme_id:
@@ -176,7 +176,8 @@ class PwpCmcLspQuery(graphene.ObjectType):
     def resolve_pwp_lsps(self, info, location_id=None, spd_id=None, search=None, include_inactive=False, first=None,
                          offset=None):
         user = info.context.user
-        require(user, "gql_work_attendance_search_perms")
+        # registering an LSP or assigning one to a subproject searches the existing LSPs first
+        require(user, ("gql_pwp_lsp_search_perms", "gql_pwp_lsp_register_perms"))
         first, offset = _page(first, offset)
         lsps = scoped(PwpLsp.objects.all(), user)
         if not include_inactive:
@@ -197,7 +198,7 @@ class PwpCmcLspQuery(graphene.ObjectType):
 
     def resolve_pwp_lsp(self, info, lsp_id):
         user = info.context.user
-        require(user, "gql_work_attendance_search_perms")
+        require(user, ("gql_pwp_lsp_search_perms", "gql_pwp_lsp_register_perms"))
         lsp = scoped(PwpLsp.objects.select_related("individual", "location", "user"), user).get(pk=lsp_id)
         return {"lsp": lsp_row(lsp, assignments=True), "permissions": _permissions(user)}
 
@@ -222,7 +223,9 @@ def _under(location_id, prefix):
 
 def _permissions(user):
     return {name: user.has_perms(getattr(Config, key)) for name, key in {
-        "manage": "gql_pwp_cmc_lsp_manage_perms", "capture": "gql_pwp_capture_perms",
+        "cmc_search": "gql_pwp_cmc_search_perms", "cmc_register": "gql_pwp_cmc_register_perms",
+        "lsp_search": "gql_pwp_lsp_search_perms", "lsp_register": "gql_pwp_lsp_register_perms",
+        "capture": "gql_pwp_capture_perms",
         "lsp_capture": "gql_pwp_lsp_capture_perms", "settings": "gql_pwp_settings_manage_perms"}.items()}
 
 
