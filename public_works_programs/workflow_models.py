@@ -327,6 +327,8 @@ class PwpPayrollBatch(PwpRecord):
     PAA_REVIEW, RETURNED, EPAYMENT, EPAYMENT_REVIEW, ACCEPTANCE = (
         "PAA_REVIEW", "RETURNED", "EPAYMENT", "EPAYMENT_REVIEW", "ACCEPTANCE")
     status = models.CharField(max_length=20, default=PAA_REVIEW)
+    # when every line was first paid (SRS FR 3.1.23): its subprojects' data sheets are then brought up to date
+    paid_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["programme", "year", "month"], name="pwp_one_payroll_per_month")]
@@ -566,7 +568,12 @@ class PwpProgressUpdate(PwpRecord):
     outputs = models.JSONField(default=list, blank=True)
     progress_percent = models.DecimalField(max_digits=5, decimal_places=2)
     person_days_to_date = models.PositiveIntegerField(default=0)
+    # what the subproject's approved muster rolls earned, and what of it was actually paid (payment reconciliation)
+    amount_due_to_date = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     amount_paid_to_date = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    # the paid payroll of the month this update follows (FR 3.1.23), when there is one
+    payroll_batch = models.ForeignKey("PwpPayrollBatch", null=True, blank=True, on_delete=models.SET_NULL,
+                                      related_name="progress_updates")
     remarks = models.TextField(blank=True)
     status = models.CharField(max_length=16, default=DRAFT)
 

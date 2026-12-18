@@ -66,11 +66,12 @@ def accepted(batch):
                                                                                          "RECONCILED")
 
 
-def accounts(batch, benefits=None):
-    """{benefit id: account} for the batch's lines (or these of them); see the module docstring."""
+def accounts(batch, benefits=None, sync=True):
+    """{benefit id: account} for the batch's lines (or these of them); see the module docstring. `sync=False` reads
+    the receipts as they are, without first receipting transfers the payment module settled meanwhile."""
     from . import payments
     is_accepted = accepted(batch)
-    if is_accepted:
+    if is_accepted and sync:
         payments.sync_receipts(batch)  # settled transfers first, so what they paid is counted (idempotent)
     benefits = list((benefits if benefits is not None else payments.batch_benefits(batch)).values_list("pk", "amount"))
     ids = [pk for pk, _ in benefits]
@@ -364,6 +365,24 @@ def muster_shares(batch):
 
 RECONCILE_KEYS = ("due", "paid_electronic", "paid_manual", "paid", "underpaid_amount", "unpaid_amount",
                   "under_review_amount", "awaiting_amount", "outstanding")
+
+
+def paid_by_muster(batch):
+    """{muster id: (due, paid)}: each muster roll's share of the payroll, and how much of it was actually paid. A line
+    is shared between the rolls it was earned on in proportion to what it earned on each (as in the report)."""
+    if not accepted(batch):
+        return {}
+    shares, _ = muster_shares(batch)
+    out = {}
+    for benefit_id, account in accounts(batch, sync=False).items():
+        earned = shares.get(benefit_id) or {}
+        total = sum(earned.values(), ZERO)
+        for muster_id, amount in earned.items():
+            if total <= 0:
+                continue
+            due, paid = out.get(muster_id, (ZERO, ZERO))
+            out[muster_id] = (due + account["due"] * amount / total, paid + account["paid"] * amount / total)
+    return out
 
 
 def subproject_reconciliation(user, filters):

@@ -315,8 +315,16 @@ def payment_stage(batch):
         return "ACCEPTANCE"
     from .reconciliation import accounts
     if status == "RECONCILED" or all(row["outstanding"] <= 0 for row in accounts(batch).values()):
+        mark_paid(batch)
         return "PAID"
     return "PAYMENT"
+
+
+def mark_paid(batch):
+    """Record when the payroll was first fully paid: its subprojects' progress updates are then due (FR 3.1.23)."""
+    if batch.paid_at is None:
+        PwpPayrollBatch.objects.filter(pk=batch.pk, paid_at__isnull=True).update(paid_at=now())
+        batch.paid_at = now()
 
 
 def _next_number(year):
@@ -428,6 +436,7 @@ def record_manual_payments(user, data):
         receipts.append(_issue(user, batch, benefit, method=PwpPaymentReceipt.MANUAL, amount=outstanding,
                                covers=outstanding, paid_at=paid_at, reference=reference, channel=channel))
     reconciliation.resolve(user, [benefit.pk for benefit in benefits])
+    payment_stage(PwpPayrollBatch.objects.select_related("payroll").get(pk=batch.pk))  # fully paid: noted
     from .workflow import event
     event(user, batch, "record_manual_payments",
           comment=f"{len(receipts)} paid by {channel.lower()} on {paid_on}, reference {reference}")

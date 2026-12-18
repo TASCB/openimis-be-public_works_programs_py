@@ -379,7 +379,54 @@ def to_date(spd, up_to=None):
             "kind", "muster__cmc_daily_wage", "muster__lsp_daily_wage").annotate(days=Count("id")):
         rate = row["muster__cmc_daily_wage"] if row["kind"] == PwpStaffAttendance.CMC else row["muster__lsp_daily_wage"]
         paid += row["days"] * (rate or 0)
-    return {"person_days": days, "staff_days": staff_days, "amount_paid": paid}
+    # what was actually paid of it (FR 3.1.20, 3.1.23): each paid payroll's lines shared between the rolls they pay
+    from . import reconciliation
+    from .workflow_models import PwpPayrollBatch
+    ids = set(musters.filter(payroll__isnull=False).values_list("pk", flat=True))
+    actual = Decimal(0)
+    for batch in PwpPayrollBatch.objects.filter(payroll__pwp_musters__in=list(ids)).distinct().select_related("payroll"):
+        actual += sum((value[1] for muster_id, value in reconciliation.paid_by_muster(batch).items()
+                       if muster_id in ids), Decimal(0))
+    return {"person_days": days, "staff_days": staff_days, "amount_due": paid,
+            "amount_paid": actual.quantize(Decimal("0.01"))}
+
+
+def paid_payrolls(spd):
+    """The fully paid payrolls this subproject's approved muster rolls were paid in, newest first."""
+    from .workflow_models import PwpPayrollBatch
+    return list(PwpPayrollBatch.objects.filter(
+        paid_at__isnull=False, payroll__pwp_musters__spd=spd, payroll__pwp_musters__status="APPROVED").distinct()
+        .order_by("-year", "-month"))
+
+
+def updates_due(spds):
+    """{subproject id: [batch]}: subprojects still at work whose muster rolls were paid in a fully paid payroll, and
+    that have no submitted progress update for that payroll's month (SRS FR 3.1.23: the data sheet is brought up to
+    date after each payment)."""
+    from .workflow_models import PwpPayrollBatch
+    open_spds = spds.filter(status="APPROVED").exclude(implementation_status__in=CLOSED)
+    pairs = set(PwpMuster.objects.filter(spd__in=open_spds, status="APPROVED", payroll__pwp_batch__paid_at__isnull=False)
+                .values_list("spd_id", "payroll__pwp_batch"))
+    if not pairs:
+        return {}
+    batches = PwpPayrollBatch.objects.in_bulk({batch for _, batch in pairs})
+    done = set(PwpProgressUpdate.objects.filter(spd_id__in={spd for spd, _ in pairs},
+                                                status=PwpProgressUpdate.SUBMITTED).values_list("spd_id", "year", "month"))
+    out = {}
+    for spd_id, batch_id in pairs:
+        batch = batches[batch_id]
+        if (spd_id, batch.year, batch.month) not in done:
+            out.setdefault(spd_id, []).append(batch)
+    return out
+
+
+def photos_overdue(spds):
+    """Subprojects at work with a progress photo checkpoint past its due date and no photo (SRS FR 3.1.22)."""
+    out = []
+    for spd in spds.filter(status="APPROVED", implementation_status="IN_PROGRESS"):
+        if any(row["status"] == "OVERDUE" for row in checkpoints(spd)):
+            out.append(spd.pk)
+    return out
 
 
 def _outputs(spd, given):
@@ -438,7 +485,10 @@ def save_progress(user, data, submit=False):
     if "remarks" in data:
         update.remarks = str(data.get("remarks") or "").strip()[:2000]
     totals = to_date(spd, (year, month))
-    update.person_days_to_date, update.amount_paid_to_date = totals["person_days"], totals["amount_paid"]
+    update.person_days_to_date = totals["person_days"]
+    update.amount_due_to_date, update.amount_paid_to_date = totals["amount_due"], totals["amount_paid"]
+    update.payroll_batch = next((batch for batch in paid_payrolls(spd)
+                                 if (batch.year, batch.month) == (year, month)), None)
     if submit:
         update.status = PwpProgressUpdate.SUBMITTED
     update.save()
@@ -450,9 +500,11 @@ def save_progress(user, data, submit=False):
 def progress_rows(spd):
     return [{"id": str(row.pk), "year": row.year, "month": row.month, "outputs": row.outputs,
              "progress_percent": str(row.progress_percent), "person_days_to_date": row.person_days_to_date,
-             "amount_paid_to_date": str(row.amount_paid_to_date), "remarks": row.remarks, "status": row.status,
-             "updated_at": row.updated_at.isoformat()}
-            for row in spd.progress_updates.order_by("-year", "-month")]
+             "amount_due_to_date": str(row.amount_due_to_date), "amount_paid_to_date": str(row.amount_paid_to_date),
+             "remarks": row.remarks, "status": row.status, "updated_at": row.updated_at.isoformat(),
+             "payroll": {"id": str(row.payroll_batch_id), "year": row.payroll_batch.year,
+                         "month": row.payroll_batch.month} if row.payroll_batch_id else None}
+            for row in spd.progress_updates.select_related("payroll_batch").order_by("-year", "-month")]
 
 
 # --- completion ---------------------------------------------------------------------------------------------------
@@ -650,7 +702,10 @@ def spd_progress(spd, user):
             "has_baseline": any(photo.kind == PwpSpdPhoto.BASELINE for photo in photos),
             "planned_outputs": planned_outputs(spd), "progress": progress_rows(spd),
             "to_date": {"person_days": totals["person_days"], "staff_days": totals["staff_days"],
-                        "amount_paid": str(totals["amount_paid"])},
+                        "amount_due": str(totals["amount_due"]), "amount_paid": str(totals["amount_paid"])},
+            "updates_due": [{"payroll_id": str(batch.pk), "year": batch.year, "month": batch.month,
+                             "paid_at": batch.paid_at.isoformat()}
+                            for batch in updates_due(type(spd).objects.filter(pk=spd.pk)).get(spd.pk, [])],
             "completion": completion_row(report, user),
             "certificate": next((certificate_row(c) for c in certificates if not c.is_cancelled), None),
             "cancelled_certificates": [certificate_row(c) for c in certificates if c.is_cancelled],

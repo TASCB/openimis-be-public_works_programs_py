@@ -113,7 +113,22 @@ Queries: `pwpCmc`, `pwpCmcs`, `pwpLsps`, `pwpLsp`, `pwpStaffRates`, `pwpMyLsp`; 
   to users with a progress, completion, certificate or PWP search right in the subproject's area.
 - **Progress updates** (`save_progress`, `submit_progress`, right 215019). There is one per subproject and month. It
   records the outputs achieved against the planned ones and a progress percentage, which cannot fall below an earlier
-  month's. Person-days and amounts paid to date come from approved and paid muster rolls.
+  month's. Person-days come from approved muster rolls. Two amounts are recorded:
+  - `amount_due_to_date`: what those rolls earned on payrolls.
+  - `amount_paid_to_date`: what was actually paid, from payment reconciliation. A payroll line is shared between the
+    rolls it pays in proportion to what was earned on each.
+- **Progress after payment (FR 3.1.23).**
+  - When every line of a payroll is first paid, `PwpPayrollBatch.paid_at` is set by `payments.mark_paid`, through
+    `payment_stage` or `record_manual_payments`.
+  - Each subproject still at work whose approved rolls were in that payroll then owes a submitted progress update for
+    the payroll's month (`progress.updates_due`).
+  - The update records the payroll it follows (`payroll_batch`).
+  - The Progress tab shows what is due, the Hub counts it (`updates_due`), and `pwpSpds(status: "UPDATE_DUE")` lists
+    those subprojects.
+- **Overdue photos (FR 3.1.22).** A checkpoint past its due date without a photo is OVERDUE on the Progress tab. The
+  Hub counts subprojects with one (`photos_overdue`), and `pwpSpds(status: "PHOTO_OVERDUE")` lists them.
+- Migration `0035_progress_after_payment` adds `paid_at`, `amount_due_to_date` and `payroll_batch`. Earlier updates
+  keep the amount they recorded as `amount_due_to_date`.
 - **Completion report** (`save_completion`, `submit_completion`, right 215020; `paa_completion`, `tmu_completion`
   and `review_completion` on the `PWP_COMPLETION_APPROVAL` flow).
   - COMPLETED needs the CMC sign-off, a completion photo and every output achieved.

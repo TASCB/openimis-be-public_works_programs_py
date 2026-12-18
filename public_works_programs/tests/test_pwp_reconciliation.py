@@ -214,3 +214,54 @@ class PwpReconciliationTest(TestCase):
         lines = self.query('query($id: UUID!) { pwpPayrollLines(batchId: $id, state: "UNDER_REVIEW") }',
                            id=str(batch.pk))["pwpPayrollLines"]
         self.assertEqual((lines["total_count"], lines["lines"][0]["case"]["kind"]), (1, "UNPAID"))
+
+    # --- progress after payment (SRS FR 3.1.22, 3.1.23) ----------------------------------------------------------
+
+    def test_a_paid_payroll_asks_for_a_progress_update_with_what_was_actually_paid(self):
+        from public_works_programs import progress
+        from public_works_programs.workflow_models import PwpMuster, PwpProgressUpdate, PwpSpd
+        batch, line = self.accepted()
+        spd = PwpMuster.objects.get().spd
+        self.assertEqual(progress.updates_due(PwpSpd.objects.all()), {})
+        case = self.record(batch, line, kind="UNDERPAID", reason="INSUFFICIENT_FUNDS", amount_paid="2000",
+                           channel="Cash", reference="V-1", paid_on=str(today()))
+        self.approve(case["id"])
+        totals = progress.to_date(spd)
+        self.assertEqual((totals["amount_due"], totals["amount_paid"]), (3000, 2000))
+        self.assertIsNone(PwpPayrollBatch.objects.get(pk=batch.pk).paid_at)
+        self.pay_by_hand(batch, line)
+        self.assertIsNotNone(PwpPayrollBatch.objects.get(pk=batch.pk).paid_at)
+        due = progress.updates_due(PwpSpd.objects.all())
+        self.assertEqual([b.pk for b in due[spd.pk]], [batch.pk])
+        hub = self.query("{ pwpHub }")["pwpHub"]
+        self.assertIn("updates_due", [item["key"] for item in hub["todo"]])
+        listed = self.query('{ pwpSpds(status: "UPDATE_DUE") }')["pwpSpds"]
+        self.assertEqual([row["id"] for row in listed["spds"]], [str(spd.pk)])
+        month = {"spd_id": str(spd.pk), "year": batch.year, "month": batch.month}
+        execute(self.paa, "save_progress", dict(month, progress_percent="30"))
+        execute(self.paa, "submit_progress", month)
+        update = PwpProgressUpdate.objects.get(spd=spd)
+        self.assertEqual((update.payroll_batch_id, update.amount_due_to_date, update.amount_paid_to_date),
+                         (batch.pk, 3000, 3000))
+        self.assertEqual(progress.updates_due(PwpSpd.objects.all()), {})
+
+    def test_overdue_progress_photos_are_listed_until_taken(self):
+        import shutil
+        import tempfile
+        from public_works_programs import progress
+        from public_works_programs.tests.test_progress import PNG
+        from public_works_programs.workflow_models import PwpSpd
+        media = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, media, ignore_errors=True)
+        muster = self.muster()
+        self.attendance(muster)
+        PwpSpd.objects.filter(pk=muster.spd_id).update(end_date=self.day + datetime.timedelta(days=90))
+        later = self.day + datetime.timedelta(days=25)
+        with patch.object(progress, "_today", return_value=later), override_settings(MEDIA_ROOT=media):
+            self.assertEqual(progress.photos_overdue(PwpSpd.objects.all()), [muster.spd_id])
+            listed = self.query('{ pwpSpds(status: "PHOTO_OVERDUE") }')["pwpSpds"]
+            self.assertEqual([row["id"] for row in listed["spds"]], [str(muster.spd_id)])
+            for day in (10, 20):
+                execute(self.paa, "upload_photo", {"spd_id": str(muster.spd_id), "kind": "PROGRESS", "content": PNG,
+                                                   "taken_on": str(self.day), "checkpoint_day": day})
+            self.assertEqual(progress.photos_overdue(PwpSpd.objects.all()), [])

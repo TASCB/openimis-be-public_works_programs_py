@@ -96,6 +96,12 @@ class PwpHubQuery(graphene.ObjectType):
         add("baseline", approved.filter(implementation_status="IN_PROGRESS").exclude(
             photos__kind="BASELINE", photos__is_deleted=False).count(), "Subprojects at work without a baseline photo",
             {"page": "subprojects", "filter": "IN_PROGRESS"}, rights["progress"])
+        if rights["progress"]:
+            from . import progress
+            add("photos_overdue", len(progress.photos_overdue(approved)), "Subprojects with a progress photo overdue",
+                {"page": "subprojects", "filter": "PHOTO_OVERDUE"})
+            add("updates_due", len(progress.updates_due(approved)),
+                "Subprojects to bring up to date after a payment", {"page": "subprojects", "filter": "UPDATE_DUE"})
         add("returned_completions", approved.filter(completion_report__status="RETURNED").count(),
             "Completion reports returned for correction", {"page": "subprojects", "filter": "IN_PROGRESS"},
             rights["completion"])

@@ -218,6 +218,12 @@ class PwpSubprojectQuery(graphene.ObjectType):
             spds = spds.filter(participant_list__status=PwpParticipantList.IN_REVIEW)
         elif status == "CHANGE_REVIEW":
             spds = spds.filter(participant_list__changes__status="IN_REVIEW").distinct()
+        elif status == "PHOTO_OVERDUE":
+            from . import progress
+            spds = spds.filter(pk__in=progress.photos_overdue(spds))
+        elif status == "UPDATE_DUE":
+            from . import progress
+            spds = spds.filter(pk__in=list(progress.updates_due(spds)))
         elif status == "ATTENDANCE":
             spds = spds.filter(participant_list__status=PwpParticipantList.APPROVED)
         elif status in STATUSES:
