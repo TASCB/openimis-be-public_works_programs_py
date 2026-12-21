@@ -38,11 +38,13 @@ from .muster_schema import PwpMusterQuery
 from .hub_schema import PwpHubQuery
 from .cmc_lsp_schema import PwpCmcLspQuery
 from .report_schema import PwpReportQuery
+from .review_schema import PwpReviewQuery
 from .payments_schema import PwpPaymentQuery
 
 
 class Query(PwpWorkflowQuery, PwpRegistrationQuery, PwpPlanRegistrationQuery, PwpLocationQuery, PwpSubprojectQuery,
-            PwpMusterQuery, PwpHubQuery, PwpCmcLspQuery, PwpReportQuery, PwpPaymentQuery, graphene.ObjectType):
+            PwpMusterQuery, PwpHubQuery, PwpCmcLspQuery, PwpReportQuery, PwpPaymentQuery, PwpReviewQuery,
+            graphene.ObjectType):
     work_attendance = OrderedDjangoFilterConnectionField(
         WorkAttendanceGQLType,
         orderBy=graphene.List(of_type=graphene.String),

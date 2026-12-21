@@ -95,3 +95,45 @@ class ReviewFlowTest(TestCase):
         request_id = spd.approval_request
         execute(self.paa, "delete_spd", {"id": spd.pk})
         self.assertEqual(ApprovalRequest.objects.get(pk=request_id).status, "CANCELLED")
+
+
+@override_settings(ROW_SECURITY=False)
+class AwaitingReviewTest(TestCase):
+    """The Awaiting review page: MINE is what the user may sign now, ALL everything in review in their area."""
+    setUpTestData = base.PwpWorkflowTest.__dict__["setUpTestData"]
+    setUp = base.PwpWorkflowTest.setUp
+    register = base.PwpWorkflowTest.register
+    capture = base.PwpWorkflowTest.capture
+
+    def awaiting(self, user, **args):
+        text = "query($scope: String, $kind: String, $search: String) { pwpAwaitingReview(scope: $scope, kind: $kind, search: $search) }"
+        response = graphene.Schema(query=Query, mutation=Mutation).execute(
+            text, variable_values=args, context_value=SimpleNamespace(user=user))
+        self.assertIsNone(response.errors, response.errors)
+        return response.data["pwpAwaitingReview"]
+
+    def test_mine_holds_what_the_user_may_sign_and_all_where_it_waits(self):
+        spd = self.capture()
+        mine = self.awaiting(self.tmu)
+        item = next(item for item in mine["items"] if item["id"] == spd["id"])
+        self.assertEqual((item["kind"], item["action"], item["data"], item["open"]["tab"], item["review"]["current"]["label"]),
+                         ("spd", "review_spd", {"id": spd["id"]}, "reviews", "PAA review"))
+        self.assertEqual(mine["kinds"].get("spd"), 1)
+        self.assertEqual(self.awaiting(self.tmu, kind="muster")["total_count"], 0)
+        self.assertEqual(self.awaiting(self.tmu, search="no such subproject")["total_count"], 0)
+        # once the TMU user signs the PAA step, a different person must sign the TMU step: not theirs, still in ALL
+        execute(self.tmu, "review_spd", {"id": spd["id"], "decision": "APPROVED"})
+        self.assertNotIn(spd["id"], [item["id"] for item in self.awaiting(self.tmu)["items"]])
+        everything = self.awaiting(self.tmu, scope="ALL")
+        item = next(item for item in everything["items"] if item["id"] == spd["id"])
+        self.assertEqual((item["review"]["current"]["label"], item["review"]["can_decide"]), ("TMU review", False))
+        self.assertGreater(everything["counts"]["ALL"], everything["counts"]["MINE"])
+        # decided, it leaves both lists
+        execute(self.paa, "review_spd", {"id": spd["id"], "decision": "APPROVED"})
+        self.assertNotIn(spd["id"], [item["id"] for item in self.awaiting(self.tmu, scope="ALL")["items"]])
+
+    def test_it_needs_a_review_right(self):
+        with patch.object(User, "has_perms", return_value=False):
+            response = graphene.Schema(query=Query, mutation=Mutation).execute(
+                "{ pwpAwaitingReview }", context_value=SimpleNamespace(user=self.tmu))
+        self.assertIn("permission", str(response.errors))

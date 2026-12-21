@@ -45,21 +45,21 @@ class PwpHubQuery(graphene.ObjectType):
         # what waits for this user: records whose current approval step they may sign
         mine = approvals.pending_counts(user)
         add("review_spds", mine.get("spd", 0), "Subprojects awaiting your review",
-            {"page": "subprojects", "filter": "IN_REVIEW"})
+            {"page": "awaitingReview", "filter": "spd"})
         add("review_lists", mine.get("list", 0), "Participant lists awaiting your review",
-            {"page": "subprojects", "filter": "LIST_REVIEW"})
+            {"page": "awaitingReview", "filter": "list"})
         add("review_musters", mine.get("muster", 0), "Muster rolls awaiting your review",
-            {"page": "musterRolls", "filter": "IN_REVIEW"})
+            {"page": "awaitingReview", "filter": "muster"})
         add("review_changes", mine.get("change", 0), "Participant exits and replacements awaiting your review",
-            {"page": "subprojects", "filter": "CHANGE_REVIEW"})
+            {"page": "awaitingReview", "filter": "change"})
         add("review_completions", mine.get("completion", 0), "Completion reports awaiting your review",
-            {"page": "subprojects", "filter": "COMPLETION_SUBMITTED"})
+            {"page": "awaitingReview", "filter": "completion"})
         add("review_cmcs", mine.get("cmc", 0), "Committees (CMC) awaiting your review",
-            {"page": "committees", "filter": "IN_REVIEW"})
+            {"page": "awaitingReview", "filter": "cmc"})
         add("review_payrolls", mine.get("payroll", 0), "Payrolls awaiting your PAA review",
-            {"page": "payrolls", "filter": "PAA_REVIEW"})
+            {"page": "awaitingReview", "filter": "payroll"})
         add("review_epayments", mine.get("epayment", 0), "Electronic payment lists awaiting your review or approval",
-            {"page": "payrolls", "filter": "EPAYMENT_REVIEW"})
+            {"page": "awaitingReview", "filter": "epayment"})
         from .workflow_models import PwpPayrollBatch
         batches = PwpPayrollBatch.objects.filter(programme__in=scoped(PwpProgramme.objects.filter(is_active=True), user))
         add("returned_payrolls", batches.filter(status=PwpPayrollBatch.RETURNED).count(),
@@ -68,7 +68,7 @@ class PwpHubQuery(graphene.ObjectType):
             "Payrolls approved by every PAA: prepare the electronic payment lists",
             {"page": "payrolls", "filter": "EPAYMENT"}, rights["payroll"])
         add("review_payment_cases", mine.get("case", 0), "Unpaid and underpaid payments awaiting your review",
-            {"page": "reconciliation", "filter": "IN_REVIEW"})
+            {"page": "awaitingReview", "filter": "case"})
         from .workflow_models import PwpPaymentCase
         add("returned_payment_cases", PwpPaymentCase.objects.filter(batch__in=batches, created_by=user,
                                                                     status=PwpPaymentCase.RETURNED).count(),
