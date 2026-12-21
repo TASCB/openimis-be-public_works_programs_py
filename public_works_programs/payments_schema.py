@@ -3,13 +3,14 @@ from decimal import Decimal
 
 import graphene
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db.models import Q
+from django.db.models import Count, Q
 from graphene.types.generic import GenericScalar
 
 from . import approvals, payments, reconciliation
 from .apps import PublicWorksProgramsConfig as Config
-from .workflow import programme_for, within_user_area
-from .workflow_models import PwpEpaymentList, PwpPaymentReceipt, PwpPayrollBatch, PwpPayrollReview, PwpWorkflowEvent
+from .workflow import programme_for, scoped, within_user_area
+from .workflow_models import (PwpEpaymentList, PwpPaymentCase, PwpPaymentReceipt, PwpPayrollBatch, PwpPayrollReview,
+                              PwpProgramme, PwpWorkflowEvent)
 from .workflow_schema import _page, _user_name
 
 
@@ -75,6 +76,46 @@ class PwpPaymentQuery(graphene.ObjectType):
                                       description="One PAA's electronic payment list with its lines, as prepared.")
     pwp_payment_receipts = GenericScalar(batch_id=graphene.UUID(required=True), paa_id=graphene.Int(),
                                          ids=graphene.List(graphene.UUID), first=graphene.Int(), offset=graphene.Int())
+
+    pwp_payment_cases = GenericScalar(
+        status=graphene.String(), kind=graphene.String(), programme_id=graphene.UUID(), search=graphene.String(),
+        first=graphene.Int(), offset=graphene.Int(),
+        description="Unpaid and underpaid payment cases (SRS FR 3.1.20) across the payrolls of the programmes and PAAs "
+                    "this user sees, newest first, each with its payroll; `counts` has the number in each status.")
+
+    def resolve_pwp_payment_cases(self, info, status=None, kind=None, programme_id=None, search=None, first=None,
+                                  offset=None):
+        user = info.context.user
+        if not user or not user.is_authenticated or not (
+                user.has_perms(Config.gql_pwp_reconciliation_perms) or user.has_perms(Config.gql_pwp_payment_case_perms)):
+            raise PermissionDenied("You do not have permission for this PWP operation.")
+        first, offset = _page(first, offset)
+        cases = PwpPaymentCase.objects.filter(batch__programme__in=scoped(PwpProgramme.objects.all(), user))
+        # as on a payroll's page: TMU (the payroll right) sees every PAA, others the PAAs in their area
+        if not user.has_perms(Config.gql_pwp_payroll_perms):
+            from location.models import Location
+            paas = Location.objects.filter(pk__in=cases.exclude(paa=None).values("paa_id").distinct()).select_related(
+                "parent__parent__parent")
+            cases = cases.filter(paa_id__in=[paa.pk for paa in paas if within_user_area(user, [paa])])
+        if programme_id:
+            cases = cases.filter(batch__programme_id=programme_id)
+        if kind:
+            cases = cases.filter(kind=kind)
+        if search:
+            cases = cases.filter(Q(benefit__code__icontains=search) | Q(benefit__individual__first_name__icontains=search)
+                                 | Q(benefit__individual__last_name__icontains=search) | Q(paa__name__icontains=search))
+        counts = {row["status"]: row["n"] for row in cases.values("status").annotate(n=Count("id"))}
+        if status:
+            cases = cases.filter(status=status)
+        total = cases.count()
+        page = cases.select_related("batch__programme", "benefit__individual", "paa", "receipt", "created_by").order_by(
+            "-created_at", "pk")[offset:offset + first]
+        programmes = scoped(PwpProgramme.objects.filter(is_active=True), user).order_by("name")
+        return {"total_count": total, "counts": counts,
+                "cases": [dict(reconciliation.case_row(case, user),
+                               payroll={"id": str(case.batch_id), "year": case.batch.year, "month": case.batch.month,
+                                        "programme": case.batch.programme.code}) for case in page],
+                "programmes": [{"id": str(row.pk), "code": row.code, "name": row.name} for row in programmes]}
 
     def resolve_pwp_payroll(self, info, batch_id):
         user = info.context.user

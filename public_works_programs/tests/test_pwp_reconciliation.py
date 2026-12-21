@@ -215,6 +215,26 @@ class PwpReconciliationTest(TestCase):
                            id=str(batch.pk))["pwpPayrollLines"]
         self.assertEqual((lines["total_count"], lines["lines"][0]["case"]["kind"]), (1, "UNPAID"))
 
+    def test_the_reconciliation_page_lists_cases_across_payrolls(self):
+        batch, line = self.accepted()
+        case = self.record(batch, line, kind="UNPAID", reason="NOT_FOUND")
+        listed = self.query('{ pwpPaymentCases }')["pwpPaymentCases"]
+        self.assertEqual((listed["total_count"], listed["counts"]), (1, {"IN_REVIEW": 1}))
+        row = listed["cases"][0]
+        self.assertEqual((row["id"], row["payroll"]["id"], row["payroll"]["month"]), (case["id"], str(batch.pk), batch.month))
+        self.assertEqual(self.query('{ pwpPaymentCases(status: "APPROVED") }')["pwpPaymentCases"]["total_count"], 0)
+        self.assertEqual(self.query('{ pwpPaymentCases(kind: "UNDERPAID") }')["pwpPaymentCases"]["total_count"], 0)
+        self.approve(case["id"])
+        approved = self.query('{ pwpPaymentCases(status: "APPROVED") }')["pwpPaymentCases"]
+        self.assertEqual((approved["total_count"], approved["counts"]), (1, {"APPROVED": 1}))
+
+    def test_the_reconciliation_page_needs_a_reconciliation_right(self):
+        from unittest.mock import patch
+        from core.models import User
+        with patch.object(User, "has_perms", return_value=False):
+            with self.assertRaisesMessage(AssertionError, "permission"):
+                self.query('{ pwpPaymentCases }')
+
     # --- progress after payment (SRS FR 3.1.22, 3.1.23) ----------------------------------------------------------
 
     def test_a_paid_payroll_asks_for_a_progress_update_with_what_was_actually_paid(self):
