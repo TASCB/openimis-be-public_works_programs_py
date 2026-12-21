@@ -337,6 +337,8 @@ class PwpSubprojectQuery(graphene.ObjectType):
             "maximum_days": muster.maximum_days, "daily_wage": str(muster.daily_wage),
             "days_captured": muster.days_captured, "days_completed": muster.days_completed, "present": muster.present,
             "payroll_id": str(muster.payroll_id) if muster.payroll_id else None,
+            # its review, for the subproject's Reviews tab (only a roll sent for review has one)
+            "review": approvals.review(muster, user),
         } for muster in spd.musters.annotate(
             days_captured=Count("days", distinct=True),
             days_completed=Count("days", filter=Q(days__status="COMPLETED"), distinct=True),
