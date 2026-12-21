@@ -219,6 +219,37 @@ class SpdParticipantTest(TestCase):
         execute(self.paa, "withdraw_sector_change", {"id": again["id"]})
         self.assertFalse(PwpSector.objects.filter(code="ENV").exists())
 
+    def test_an_unused_sector_is_deleted_only_once_another_user_approves(self):
+        new = self.review(self.propose(code="FOREST", name="Forestry"))
+        sector_id = new["sector_id"]
+        detail = self.graphql('query($id: UUID!) { pwpSector(sectorId: $id) }', id=sector_id)["pwpSector"]
+        self.assertEqual((detail["sector"]["code"], detail["sector"]["used"], detail["pending"]), ("FOREST", 0, None))
+        self.assertEqual([item["kind"] for item in detail["history"]], ["NEW"])
+        removal = self.propose(id=sector_id, remove=True, note="Never used")
+        detail = self.graphql('query($id: UUID!) { pwpSector(sectorId: $id) }', id=sector_id)["pwpSector"]
+        self.assertEqual((detail["pending"]["kind"], detail["sector"]["pending"]), ("REMOVE", True))
+        self.assertTrue(PwpSector.objects.filter(pk=sector_id).exists())
+        self.review(removal)
+        self.assertFalse(PwpSector.objects.filter(pk=sector_id).exists())
+        history = self.graphql("{ pwpSectors(includeInactive: true) }")["pwpSectors"]["history"]
+        self.assertEqual([item["kind"] for item in history[:2]], ["REMOVE", "NEW"])
+        self.assertEqual(history[0]["previous"]["code"], "FOREST")
+
+    def test_a_sector_with_subprojects_cannot_be_deleted(self):
+        self.spd(sector_id=str(self.sector.pk), sector=None)
+        with self.assertRaisesMessage(ValidationError, "Deactivate it instead"):
+            self.propose(id=str(self.sector.pk), remove=True)
+        detail = self.graphql('query($id: UUID!) { pwpSector(sectorId: $id) }', id=str(self.sector.pk))["pwpSector"]
+        self.assertEqual(detail["sector"]["used"], 1)
+        self.assertEqual(len(detail["subprojects"]), 1)
+
+    def test_a_subproject_captured_after_a_deletion_is_proposed_blocks_it(self):
+        removal = self.propose(id=str(self.sector.pk), remove=True)
+        self.spd(sector_id=str(self.sector.pk), sector=None)
+        with self.assertRaisesMessage(ValidationError, "deactivate the sector instead"):
+            self.review(removal)
+        self.assertTrue(PwpSector.objects.filter(pk=self.sector.pk).exists())
+
     def test_proposing_and_reviewing_need_their_own_rights(self):
         from unittest.mock import patch
         from django.core.exceptions import PermissionDenied

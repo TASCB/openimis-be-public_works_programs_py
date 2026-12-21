@@ -91,12 +91,20 @@ def _event_row(event, names):
             "by": _user_name(event.created_by), "at": event.created_at.isoformat()}
 
 
+def _sector_row(sector):
+    return {"id": str(sector.pk), "code": sector.code, "name": sector.name, "description": sector.description,
+            "is_active": sector.is_active, "used": sector.used, "data_sheet_fields": sector.data_sheet_fields or [],
+            "assets": spd_sheet.sector_assets(sector), "created_at": sector.created_at.isoformat(),
+            "updated_at": sector.updated_at.isoformat()}
+
+
 def _sector_change(change, user):
     proposed = {"code": change.code, "name": change.name, "description": change.description, "is_active": change.is_active,
                 "data_sheet_fields": change.data_sheet_fields or [],
                 "assets": spd_sheet.sector_assets(change)}
     return {"id": str(change.pk), "sector_id": str(change.sector_id) if change.sector_id else None,
-            "kind": "EDIT" if change.previous else "NEW", "proposed": proposed,
+            "kind": "REMOVE" if (change.json_ext or {}).get("remove") else "EDIT" if change.previous else "NEW",
+            "proposed": proposed,
             # a change proposed before sectors had assets: the sector had none then
             "previous": {"assets": [], **change.previous} if change.previous else None,
             "note": change.note, "status": change.status, "own": change.created_by_id == user.pk,
@@ -180,11 +188,7 @@ class PwpSubprojectQuery(graphene.ObjectType):
             sectors = sectors.filter(is_active=True)
         manage = user.has_perms(Config.gql_pwp_settings_manage_perms)
         review = user.has_perms(Config.gql_pwp_sector_approve_perms)
-        result = {"sectors": [{"id": str(sector.pk), "code": sector.code, "name": sector.name,
-                               "description": sector.description, "is_active": sector.is_active, "used": sector.used,
-                               "data_sheet_fields": sector.data_sheet_fields or [],
-                               "assets": spd_sheet.sector_assets(sector),
-                               "updated_at": sector.updated_at.isoformat()} for sector in sectors],
+        result = {"sectors": [_sector_row(sector) for sector in sectors],
                   "permissions": {"manage": manage, "review": review}}
         if include_inactive and (manage or review):
             changes = PwpSectorChange.objects.select_related("created_by", "reviewed_by").order_by("-created_at")
@@ -194,6 +198,34 @@ class PwpSubprojectQuery(graphene.ObjectType):
             pending_ids = {change["sector_id"] for change in result["pending"]}
             for sector in result["sectors"]:
                 sector["pending"] = sector["id"] in pending_ids
+        return result
+
+    pwp_sector = GenericScalar(sector_id=graphene.UUID(required=True),
+                               description="One sector: its details, subproject data sheet and assets, the change "
+                                           "awaiting review and earlier changes, and the newest subprojects under it.")
+
+    def resolve_pwp_sector(self, info, sector_id):
+        user = info.context.user
+        require(user, "gql_work_attendance_search_perms")
+        sector = PwpSector.objects.annotate(used=Count("spds")).get(pk=sector_id)
+        manage = user.has_perms(Config.gql_pwp_settings_manage_perms)
+        review = user.has_perms(Config.gql_pwp_sector_approve_perms)
+        result = {"sector": _sector_row(sector), "permissions": {"manage": manage, "review": review},
+                  "pending": None, "history": []}
+        if manage or review:
+            changes = sector.changes.select_related("created_by", "reviewed_by").order_by("-created_at")
+            pending = changes.filter(status=PwpSectorChange.PENDING).first()
+            result["pending"] = _sector_change(pending, user) if pending else None
+            result["history"] = [_sector_change(change, user) for change in
+                                 changes.exclude(status=PwpSectorChange.PENDING)[:50]]
+        result["sector"]["pending"] = bool(result["pending"])
+        # the subprojects under it that this user may see
+        spds = scoped(PwpSpd.objects.filter(sector=sector), user) if user.has_perms(Config.gql_pwp_spd_search_perms) \
+            else PwpSpd.objects.none()
+        result["subprojects"] = [{"id": str(spd.pk), "name": spd.name, "status": spd.status,
+                                  "place": location_label(spd.location), "start_date": str(spd.start_date)}
+                                 for spd in spds.select_related("location").order_by("-created_at")[:20]]
+        result["subprojects_visible"] = spds.count()
         return result
 
     def resolve_pwp_spds(self, info, programme_id=None, search=None, status=None, sector_id=None, first=None,

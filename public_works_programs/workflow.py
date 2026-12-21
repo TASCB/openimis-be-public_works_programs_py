@@ -536,8 +536,30 @@ def _check_sector_names(code, name, sector_id=None, change_id=None):
         raise ValidationError("A change awaiting review already proposes this code or name.")
 
 
+def _propose_sector_removal(user, data):
+    """Maker: propose deleting a sector no subproject uses. A sector in use is deactivated instead, so its
+    subprojects keep it."""
+    sector = PwpSector.objects.select_for_update().get(pk=data["id"])
+    if sector.changes.filter(status=PwpSectorChange.PENDING).exists():
+        raise ValidationError("A change to this sector is already awaiting review.")
+    if sector.spds.exists():
+        raise ValidationError("Subprojects are captured under this sector, so it cannot be deleted. Deactivate it instead.")
+    values = _sector_values(sector)
+    fields = {key: value for key, value in values.items() if key != "assets"}
+    change = PwpSectorChange.objects.create(created_by=user, sector=sector, note=str(data.get("note") or "").strip(),
+                                            previous=values, json_ext={"assets": values["assets"], "remove": True},
+                                            **fields)
+    event(user, change, "propose_sector_removal", comment=change.note)
+    return {"id": str(change.pk), "status": change.status}
+
+
 def propose_sector(user, data):
-    """Maker: propose a new sector (no `id`) or a change to one. Nothing changes until another user approves."""
+    """Maker: propose a new sector (no `id`), a change to one, or (`remove`) deleting an unused one. Nothing changes
+    until another user approves."""
+    if data.get("remove"):
+        if not data.get("id"):
+            raise ValidationError("Choose the sector to delete.")
+        return _propose_sector_removal(user, data)
     code = str(data.get("code") or "").strip().upper()
     name = str(data.get("name") or "").strip()
     if not code or not name:
@@ -584,7 +606,16 @@ def review_sector_change(user, data):
         raise ValidationError("Choose APPROVED or RETURNED.")
     if decision == PwpSectorChange.RETURNED and not comment:
         raise ValidationError("Explain what must change before returning it.")
-    if decision == PwpSectorChange.APPROVED:
+    if decision == PwpSectorChange.APPROVED and (change.json_ext or {}).get("remove"):
+        sector = PwpSector.objects.select_for_update().get(pk=change.sector_id)
+        if sector.spds.exists():
+            raise ValidationError("Subprojects were captured under this sector since the deletion was proposed. Return "
+                                  "it and deactivate the sector instead.")
+        # the proposals keep what the sector was (code, name, previous), so its history outlives it
+        sector.changes.update(sector=None)
+        change.sector = None
+        sector.delete()
+    elif decision == PwpSectorChange.APPROVED:
         _check_sector_names(change.code, change.name, change.sector_id, change.pk)
         sector = PwpSector.objects.select_for_update().get(pk=change.sector_id) if change.sector_id \
             else PwpSector(created_by=change.created_by)
